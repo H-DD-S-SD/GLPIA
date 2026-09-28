@@ -1,0 +1,109 @@
+import { randomUUID } from "node:crypto";
+
+export interface PendingAction {
+  id: string;
+  kind: string; // ex: "ticket.update", "ticket.followup", "ticket.assign"
+  summary: string; // titre court : "Modifier le ticket #12345"
+  detail: string; // corps lisible, prêt pour la boîte de dialogue
+  createdAt: number;
+  expiresAt: number;
+  /** Exécutable réel (appel GLPI) — uniquement déclenché par confirm(). */
+  execute: () => Promise<unknown>;
+}
+
+export interface PendingActionView {
+  id: string;
+  kind: string;
+  summary: string;
+  detail: string;
+  createdAt: number;
+  expiresAt: number;
+}
+
+/**
+ * Registre des actions d'écriture en attente de confirmation utilisateur.
+ *
+ * Principe de sécurité central de GLPIA : AUCUN outil d'écriture n'appelle
+ * GLPI directement. Il enregistre ici une action « stagée » avec une
+ * description lisible ; seule `confirm()` exécute réellement l'appel. Un LLM
+ * qui invoque un outil d'écriture ne peut donc jamais provoquer une mutation
+ * silencieuse : il ne produit qu'une entrée en attente, qui exige une
+ * confirmation explicite (et expire sinon).
+ */
+export class ApprovalStore {
+  private pending = new Map<string, PendingAction>();
+  private ttlMs: number;
+
+  constructor(ttlSec: number) {
+    // Config impose déjà un plancher (GLPI_PENDING_TTL, min 10 s) ; ici on garde
+    // la valeur brute (>=0) pour rester prévisible, y compris en test.
+    this.ttlMs = Math.max(1, ttlSec) * 1000;
+    if (ttlSec <= 0) this.ttlMs = 1000;
+  }
+
+  get size(): number {
+    return this.pending.size;
+  }
+
+  stage(input: Omit<PendingAction, "id" | "createdAt" | "expiresAt">): PendingActionView {
+    const now = Date.now();
+    const action: PendingAction = {
+      ...input,
+      id: randomUUID(),
+      createdAt: now,
+      expiresAt: now + this.ttlMs,
+    };
+    this.pending.set(action.id, action);
+    return this.toView(action);
+  }
+
+  /**
+   * Exécute l'action en attente si elle existe et n'a pas expiré.
+   * Lève une erreur si inconnue ou expirée (action supprimée dans ce cas).
+   */
+  async confirm(id: string): Promise<{ result: unknown; action: PendingActionView }> {
+    const action = this.pending.get(id);
+    if (!action) {
+      throw new Error(`Action en attente inconnue ou déjà traitée : ${id}`);
+    }
+    if (Date.now() > action.expiresAt) {
+      this.pending.delete(id);
+      throw new Error(`Action en attente expirée (délai de ${this.ttlMs / 1000}s dépassé) : ${id}`);
+    }
+    this.pending.delete(id);
+    const result = await action.execute();
+    return { result, action: this.toView(action) };
+  }
+
+  cancel(id: string): boolean {
+    return this.pending.delete(id);
+  }
+
+  list(): PendingActionView[] {
+    this.purgeExpired();
+    return [...this.pending.values()].map((a) => this.toView(a));
+  }
+
+  get(id: string): PendingActionView | null {
+    const a = this.pending.get(id);
+    return a ? this.toView(a) : null;
+  }
+
+  private purgeExpired(): void {
+    const now = Date.now();
+    for (const [k, v] of this.pending) {
+      if (now > v.expiresAt) this.pending.delete(k);
+    }
+  }
+
+  private toView(a: PendingAction): PendingActionView {
+    return {
+      id: a.id,
+      kind: a.kind,
+      summary: a.summary,
+      detail: a.detail,
+      createdAt: a.createdAt,
+      expiresAt: a.expiresAt,
+    };
+  }
+}

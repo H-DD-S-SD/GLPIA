@@ -1,0 +1,524 @@
+import type { GlpiClient } from "../glpi/client.js";
+import type { ResolvedConfig } from "../config.js";
+import { SearchFieldMapper, TICKET_FIELD_ALIASES } from "../glpi/searchMap.js";
+import {
+  IMPACT_LABELS,
+  PRIORITY_LABELS,
+  TICKET_STATUS_LABELS,
+  TICKET_TYPE_LABELS,
+  TicketUserType,
+  type LogEntry,
+  type TicketRef,
+  type TimelineItem,
+} from "../glpi/types.js";
+
+export interface SearchCriterion {
+  /** Nom de champ lisible, id numérique, ou libellé. */
+  field: string | number;
+  searchtype?: "contains" | "equals" | "notequals" | "is" | "isnot" | "under" | "notunder";
+  value: string | number;
+  link?: "AND" | "OR" | "AND NOT" | "OR NOT";
+}
+
+export interface TicketSearchOptions {
+  query?: string;
+  statuses?: number[];
+  types?: number[];
+  assignedToUserId?: number;
+  requesterUserId?: number;
+  categoryId?: number;
+  dateFrom?: string;
+  dateSince?: string; // date_mod >= (ISO)
+  limit?: number;
+  sort?: string;
+  order?: "ASC" | "DESC";
+  criteria?: SearchCriterion[];
+}
+
+/**
+ * Couche de service métier GLPI.
+ *
+ * Elle demeure totalement agnostique du protocole MCP et fournit des méthodes
+ * typées orientées métier (tickets, utilisateurs, matériels…). C'est ici que
+ * vit toute la logique ; la couche MCP ne fait que brancher des outils dessus.
+ */
+export class GlpiService {
+  readonly fields: SearchFieldMapper;
+
+  constructor(
+    readonly client: GlpiClient,
+    readonly cfg: ResolvedConfig,
+  ) {
+    this.fields = new SearchFieldMapper(client);
+  }
+
+  // ===================== LECTURE =====================
+
+  async getTicket(id: number, opts: { withIncidents?: boolean } = {}): Promise<TicketRef> {
+    return (await this.client.getItem("Ticket", id, {
+      with_documents: 0,
+      with_contracts: 0,
+      with_softwares: 0,
+    })) as TicketRef;
+  }
+
+  async searchTickets(opts: TicketSearchOptions = {}): Promise<Array<Record<string, unknown>>> {
+    const criteria: SearchCriterion[] = [...(opts.criteria ?? [])];
+
+    // Critère texte libre : champ name (intitulé).
+    if (opts.query) {
+      criteria.push({ field: "name", searchtype: "contains", value: opts.query, link: criteria.length ? "AND" : undefined });
+    }
+    // Statuts : le moteur GLPI gère la multi-sélection sur status.
+    if (opts.statuses?.length) {
+      criteria.push({ field: "status", searchtype: "equals", value: opts.statuses.join("|"), link: criteria.length ? "AND" : undefined });
+    }
+    if (opts.types?.length) {
+      criteria.push({ field: "type", searchtype: "equals", value: opts.types.join("|"), link: criteria.length ? "AND" : undefined });
+    }
+    if (opts.assignedToUserId) {
+      criteria.push({ field: "users_id_assign", searchtype: "equals", value: opts.assignedToUserId, link: criteria.length ? "AND" : undefined });
+    }
+    if (opts.requesterUserId) {
+      criteria.push({ field: "users_id_recipient", searchtype: "equals", value: opts.requesterUserId, link: criteria.length ? "AND" : undefined });
+    }
+    if (opts.categoryId) {
+      criteria.push({ field: "itilcategories_id", searchtype: "under", value: opts.categoryId, link: criteria.length ? "AND" : undefined });
+    }
+    if (opts.dateFrom) {
+      criteria.push({ field: "date", searchtype: "is", value: opts.dateFrom, link: criteria.length ? "AND" : undefined });
+    }
+    if (opts.dateSince) {
+      criteria.push({ field: "date_mod", searchtype: "is", value: opts.dateSince, link: criteria.length ? "AND" : undefined });
+    }
+
+    const resolved = (await Promise.all(
+      criteria.map(async (c) => ({
+        field: await this.fields.resolveFieldId("Ticket", TICKET_FIELD_ALIASES[String(c.field).toLowerCase()] ?? c.field),
+        searchtype: c.searchtype ?? "contains",
+        value: String(c.value),
+        link: c.link,
+      })),
+    )).filter((c) => c.field !== null) as Array<{ field: number; searchtype: string; value: string; link?: "AND" | "OR" | "AND NOT" | "OR NOT" }>;
+
+    const displayFields = ["name", "status", "priority", "type", "date", "date_mod", "itilcategories_id", "entities_id"];
+    const forcedisplay = await this.fields.resolveForcedDisplay(
+      "Ticket",
+      displayFields.map((f) => TICKET_FIELD_ALIASES[f] ?? f),
+    );
+    const sortId = opts.sort ? await this.fields.resolveFieldId("Ticket", TICKET_FIELD_ALIASES[opts.sort.toLowerCase()] ?? opts.sort) : undefined;
+
+    return this.client.search("Ticket", resolved, {
+      forcedisplay,
+      range: `0-${(opts.limit ?? 50) - 1}`,
+      sort: sortId ?? undefined,
+      order: opts.order ?? "DESC",
+    });
+  }
+
+  async getFollowups(ticketId: number): Promise<Array<Record<string, unknown>>> {
+    return this.client.getSubItems("Ticket", ticketId, "ITILFollowup");
+  }
+
+  async getTasks(ticketId: number): Promise<Array<Record<string, unknown>>> {
+    return this.client.getSubItems("Ticket", ticketId, "TicketTask");
+  }
+
+  async getSolutions(ticketId: number): Promise<Array<Record<string, unknown>>> {
+    return this.client.getSubItems("Ticket", ticketId, "ITILSolution");
+  }
+
+  async getDocuments(ticketId: number): Promise<Array<Record<string, unknown>>> {
+    return this.client.getSubItems("Ticket", ticketId, "Document_Item");
+  }
+
+  async getValidations(ticketId: number): Promise<Array<Record<string, unknown>>> {
+    return this.client.getSubItems("Ticket", ticketId, "Ticket_Validation");
+  }
+
+  /**
+   * Timeline complète et ordonnée d'un ticket : suivis + tâches + solutions
+   * + documents, triés par date croissante.
+   */
+  async getTimeline(ticketId: number): Promise<TimelineItem[]> {
+    const [fups, tasks, sols, docs] = await Promise.all([
+      this.getFollowups(ticketId),
+      this.getTasks(ticketId),
+      this.getSolutions(ticketId),
+      this.getDocuments(ticketId),
+    ]);
+    const items: TimelineItem[] = [];
+    for (const f of fups)
+      items.push({ ...(f as unknown as TimelineItem), kind: "followup", heading: "Suivi" });
+    for (const t of tasks)
+      items.push({ ...(t as unknown as TimelineItem), kind: "task", heading: "Tâche" });
+    for (const s of sols)
+      items.push({ ...(s as unknown as TimelineItem), kind: "solution", heading: "Solution" });
+    for (const d of docs)
+      items.push({ ...(d as unknown as TimelineItem), kind: "document", heading: "Document" });
+    items.sort((a, b) => String(a.date ?? "").localeCompare(String(b.date ?? "")));
+    return items;
+  }
+
+  async getHistory(ticketId: number): Promise<LogEntry[]> {
+    const r = await this.client.getSubItems("Ticket", ticketId, "Log");
+    return r as unknown as LogEntry[];
+  }
+
+  // ===================== RECHERCHES GÉNÉRIQUES =====================
+
+  async searchUsers(query?: string, limit = 20): Promise<Array<Record<string, unknown>>> {
+    const criteria: SearchCriterion[] = [];
+    if (query) {
+      criteria.push({ field: "name", searchtype: "contains", value: query, link: undefined });
+      criteria.push({ field: "realname", searchtype: "contains", value: query, link: "OR" });
+      criteria.push({ field: "firstname", searchtype: "contains", value: query, link: "OR" });
+    }
+    const resolved = (await Promise.all(criteria.map(async (c) => ({
+      field: await this.fields.resolveFieldId("User", c.field as string),
+      searchtype: c.searchtype ?? "contains",
+      value: String(c.value),
+      link: c.link,
+    })))).filter((c) => c.field !== null) as Array<{ field: number; searchtype: string; value: string; link?: "AND" | "OR" | "AND NOT" | "OR NOT" }>;
+    const forced = await this.fields.resolveForcedDisplay("User", ["id", "name", "realname", "firstname", "email"]);
+    return this.client.search("User", resolved, { forcedisplay: forced, range: `0-${limit - 1}` });
+  }
+
+  async getUser(id: number): Promise<Record<string, unknown>> {
+    return this.client.getItem("User", id);
+  }
+
+  async getGroup(id: number): Promise<Record<string, unknown>> {
+    return this.client.getItem("Group", id);
+  }
+
+  async searchGroups(query?: string, limit = 20): Promise<Array<Record<string, unknown>>> {
+    const criteria: SearchCriterion[] = [];
+    if (query) criteria.push({ field: "name", searchtype: "contains", value: query });
+    const resolved = (await Promise.all(criteria.map(async (c) => ({
+      field: await this.fields.resolveFieldId("Group", String(c.field)),
+      searchtype: c.searchtype ?? "contains",
+      value: String(c.value),
+    })))).filter((c) => c.field !== null) as Array<{ field: number; searchtype: string; value: string }>;
+    return this.client.search("Group", resolved, { range: `0-${limit - 1}` });
+  }
+
+  async searchEntities(query?: string, limit = 20): Promise<Array<Record<string, unknown>>> {
+    const criteria: SearchCriterion[] = [];
+    if (query) criteria.push({ field: "name", searchtype: "contains", value: query });
+    const resolved = (await Promise.all(criteria.map(async (c) => ({
+      field: await this.fields.resolveFieldId("Entity", String(c.field)),
+      searchtype: c.searchtype ?? "contains",
+      value: String(c.value),
+    })))).filter((c) => c.field !== null) as Array<{ field: number; searchtype: string; value: string }>;
+    return this.client.search("Entity", resolved, { range: `0-${limit - 1}` });
+  }
+
+  async searchAssets(itemtype: string, query?: string, limit = 20): Promise<Array<Record<string, unknown>>> {
+    const criteria: SearchCriterion[] = [];
+    if (query) criteria.push({ field: "name", searchtype: "contains", value: query });
+    const resolved = (await Promise.all(criteria.map(async (c) => ({
+      field: await this.fields.resolveFieldId(itemtype, "name"),
+      searchtype: "contains",
+      value: String(c.value),
+    })))).filter((c) => c.field !== null) as Array<{ field: number; searchtype: string; value: string }>;
+    return this.client.search(itemtype, resolved, { range: `0-${limit - 1}` });
+  }
+
+  async searchCategories(query?: string, limit = 20): Promise<Array<Record<string, unknown>>> {
+    const criteria: SearchCriterion[] = [];
+    if (query) criteria.push({ field: "name", searchtype: "contains", value: query });
+    const resolved = (await Promise.all(criteria.map(async (c) => ({
+      field: await this.fields.resolveFieldId("ITILCategory", String(c.field)),
+      searchtype: c.searchtype ?? "contains",
+      value: String(c.value),
+    })))).filter((c) => c.field !== null) as Array<{ field: number; searchtype: string; value: string }>;
+    return this.client.search("ITILCategory", resolved, { range: `0-${limit - 1}` });
+  }
+
+  // ===================== ÉCRITURE =====================
+
+  createTicket(fields: Record<string, unknown>): Promise<Array<{ id: number }>> {
+    return this.client.addItem("Ticket", [fields]);
+  }
+
+  updateTicket(id: number, fields: Record<string, unknown>): Promise<{ id: number }> {
+    return this.client.updateItem("Ticket", id, fields);
+  }
+
+  addFollowup(ticketId: number, content: string, isPrivate = false): Promise<Array<{ id: number }>> {
+    // Le suivi est un sous-élément ITILFollowup du ticket.
+    const payload = { content, is_private: isPrivate, items_id: ticketId, itemtype: "Ticket" };
+    return this.client.addItem("ITILFollowup", [payload]);
+  }
+
+  addTask(ticketId: number, fields: Record<string, unknown>): Promise<Array<{ id: number }>> {
+    return this.client.addItem("TicketTask", [{ ...fields, tickets_id: ticketId }]);
+  }
+
+  addSolution(ticketId: number, content: string, status = 5): Promise<Array<{ id: number }>> {
+    return this.client.addItem("ITILSolution", [
+      { content, items_id: ticketId, itemtype: "Ticket", status },
+    ]);
+  }
+
+  /** Assigne un ou des techniciens/groupe à un ticket via Ticket_User. */
+  assignTicketUsers(ticketId: number, userIds: number[], type: TicketUserType): Promise<Array<{ id: number }>> {
+    const items = userIds.map((users_id) => ({
+      tickets_id: ticketId,
+      users_id,
+      type,
+      use_notification: 1,
+    }));
+    return this.client.addItem("Ticket_User", items);
+  }
+
+  assignTicketGroups(ticketId: number, groupIds: number[], type: TicketUserType): Promise<Array<{ id: number }>> {
+    const items = groupIds.map((groups_id) => ({
+      tickets_id: ticketId,
+      groups_id,
+      type,
+      use_notification: 1,
+    }));
+    return this.client.addItem("Group_Ticket", items);
+  }
+
+  // ===================== INFO POSTE (asset enrichi) =====================
+
+  /**
+   * Fiche complète d'un poste : ordinateur trouvé par une valeur unique
+   * (serial, numéro d'inventaire ou nom), son utilisateur, ses périphériques
+   * liés (moniteurs, périphériques, imprimantes) et ses consommables.
+   *
+   * Consommables selon DEUX mécanismes GLPI :
+   *  1) attribution native : unité Consumable avec itemtype=Computer,
+   *     items_id=<id> (ou attribuée à l'utilisateur du poste) ;
+   *  2) rattachement TEXTUEL : les lots de consommables (ConsumableItem)
+   *     référencent le serial du poste dans leur champ Commentaires
+   *     (search option 122) — pratique répandue sur le terrain.
+   */
+  async getAssetInfo(query: string): Promise<Record<string, unknown>> {
+    const q = query.trim();
+    if (!q) throw new Error("Valeur de recherche vide.");
+
+    // 1) Trouver l'ordinateur : on balaie les champs usuels porteurs de
+    //    l'identifiant (name, serial, otherserial, et champs dérivés selon
+    //    la version : sur certaines instances, le serial est exposé sous un
+    //    autre id). Stratégie : chercher via /search/AllAssets une fois (nom,
+    //    serial, inventaire selon la config), puis Computer en secours.
+    let computer: Record<string, unknown> | null = null;
+    let matchedField: string | null = null;
+
+    const trySearch = async (itemtype: string, fields: number[]): Promise<Array<Record<string, unknown>>> => {
+      for (const field of fields) {
+        try {
+          const rows = await this.client.search(
+            itemtype,
+            [{ field, searchtype: "contains", value: q }],
+            { range: "0-9" },
+          );
+          if (rows.length > 0) return rows;
+        } catch {
+          /* champ inexistant selon la version : on continue */
+        }
+      }
+      return [];
+    };
+
+    const candidates = await trySearch("AllAssets", [1, 2, 3, 4, 5, 6, 7]);
+    const row = candidates.find((r) => r["itemtype"] === "Computer") ?? candidates[0];
+    if (row) {
+      // AllAssets ne donne pas le champ 40 ; on récupère le computer complet.
+      const id = Number(row["id"]);
+      const itemType = String(row["itemtype"] ?? "Computer");
+      if (itemType === "Computer") {
+        computer = await this.getComputer(id);
+        matchedField = "Allassets";
+      } else {
+        // trouvé un autre type d'actif : on cherche l'ordinateur par le même nom.
+        const comps = await trySearch("Computer", [1, 2, 3, 4, 5]);
+        const c = comps[0];
+        if (c) {
+          computer = await this.getComputer(Number(c["id"]));
+          matchedField = "Computer";
+        }
+      }
+    }
+    if (!computer) {
+      // dernier recours : Computer direct sur les champs usuels
+      const comps = await trySearch("Computer", [1, 2, 3, 4, 5, 40, 47]);
+      const c = comps[0];
+      if (c) {
+        computer = await this.getComputer(Number(c["id"]));
+        matchedField = "Computer";
+      }
+    }
+    if (!computer) {
+      return { found: false, query: q };
+    }
+    const cid = Number(computer["id"]);
+
+    // 2) Utilisateur associé.
+    let user: Record<string, unknown> | null = null;
+    const uid = Number(computer["users_id"]);
+    if (Number.isFinite(uid) && uid > 0) {
+      try {
+        user = await this.getUser(uid);
+      } catch {
+        /* best effort */
+      }
+    }
+
+    // 3) Périphériques liés : via la table de jointure Computer_Item
+    //    (computers_id/itemtype/items_id). NB : sur GLPI 11 le sub-endpoint
+    //    ignore l'id et renvoie toute la table — on filtre computers_id côté
+    //    client, puis on résout chaque objet lié.
+    const linked: Record<string, unknown[]> = { monitor: [], peripheral: [], printer: [] };
+    try {
+      const links = await this.client.getSubItems("Computer", cid, "Computer_Item");
+      const active = links.filter(
+        (l) => Number(l["computers_id"]) === cid && Number(l["is_deleted"] ?? 0) === 0,
+      );
+      for (const l of active) {
+        const itemType = String(l["itemtype"] ?? "");
+        const itemId = Number(l["items_id"]);
+        if (!itemType || !Number.isFinite(itemId)) continue;
+        const bucket =
+          itemType === "Monitor" ? "monitor"
+          : itemType === "Printer" ? "printer"
+          : itemType === "Peripheral" ? "peripheral"
+          : null;
+        if (!bucket) continue;
+        try {
+          const obj = await this.client.getItem(itemType, itemId);
+          (linked[bucket] as Array<Record<string, unknown>>).push({
+            id: itemId,
+            name: obj["name"],
+            serial: obj["serial"],
+          });
+        } catch {
+          /* objet lié inaccessible : on l'ignore */
+        }
+      }
+    } catch {
+      /* Computer_Item inaccessible : listes vides */
+    }
+
+    // 4a) Consommables attribués NATIVEMENT à ce computer (items_id + itemtype=Computer).
+    const consumables: Array<Record<string, unknown>> = [];
+    const seen = new Set<number>();
+    try {
+      // il faut filtrer sur items_id ET itemtype : on cherche l'id de l'option itemtype
+      const optItemType = await this.fields.resolveFieldId("Consumable", "itemtype").catch(() => null);
+      const optItems = await this.fields.resolveFieldId("Consumable", "items_id");
+      if (optItems) {
+        const criteria: Array<{ field: number; searchtype: string; value: string; link?: "AND" }> = [
+          { field: optItems, searchtype: "equals", value: String(cid) },
+        ];
+        if (optItemType) criteria.push({ field: optItemType, searchtype: "equals", value: "Computer", link: "AND" });
+        const rows = await this.client.search("Consumable", criteria, { forcedisplay: [1, 2, 3, 4], range: "0-49" });
+        for (const r of rows) consumables.push({ ...r, via: "computer" });
+        rows.forEach((r) => seen.add(Number(r["id"])));
+      }
+    } catch {
+      /* best effort */
+    }
+    // et à l'utilisateur du poste (les consommables GLPI sont souvent affectés à des users).
+    if (uid > 0) {
+      try {
+        const criteria: Array<{ field: number; searchtype: string; value: string; link?: "AND" }> = [
+          { field: 6, searchtype: "equals", value: String(uid) }, // 6 = items_id (User)
+        ];
+        const optItemType2 = await this.fields.resolveFieldId("Consumable", "itemtype").catch(() => null);
+        if (optItemType2) criteria.push({ field: optItemType2, searchtype: "equals", value: "User", link: "AND" });
+        const rows = await this.client.search("Consumable", criteria, { forcedisplay: [1, 2, 3], range: "0-49" });
+        for (const r of rows) {
+          const rid = Number(r["id"]);
+          if (!seen.has(rid)) {
+            consumables.push({ ...r, via: "user" });
+            seen.add(rid);
+          }
+        }
+      } catch {
+        /* best effort */
+      }
+    }
+
+    // 4b) Consommables rattachés PAR COMMENTAIRE (serial mentionné dans les
+    //     commentaires financiers/administratifs d'un lot ConsumableItem).
+    try {
+      const commentField = await this.fields.resolveFieldId("ConsumableItem", "comment");
+      if (commentField) {
+        const rows = await this.client.search(
+          "ConsumableItem",
+          [{ field: commentField, searchtype: "contains", value: q }],
+          { forcedisplay: [1, 2], range: "0-49" },
+        );
+        for (const r of rows) {
+          const lotId = Number(r["id"] ?? r["2"]);
+          // détails du lot : nom, référence, stock restant
+          let lot: Record<string, unknown> = {};
+          try {
+            lot = await this.client.getItem("ConsumableItem", lotId);
+          } catch {
+            /* best effort */
+          }
+          consumables.push({
+            via: "comment",
+            lot_id: lotId || null,
+            lot_name: lot["name"] ?? r["1"],
+            ref: lot["ref"] ?? null,
+            manufacturer: lot["manufacturers_id"] ?? null,
+            comment_excerpt: lot["comment"] ?? r["122"] ?? null,
+            type_id: lot["consumableitemtypes_id"] ?? null,
+          });
+        }
+      }
+    } catch {
+      /* best effort */
+    }
+
+    return {
+      found: true,
+      query: q,
+      matched_field: matchedField,
+      computer: {
+        id: cid,
+        name: computer["name"],
+        serial: computer["serial"],
+        otherserial: computer["otherserial"],
+        type: computer["computertypes_id"],
+        manufacturer: computer["manufacturers_id"],
+        state: computer["states_id"],
+        location: computer["locations_id"],
+        user: user
+          ? { id: user["id"], login: user["name"], realname: user["realname"], firstname: user["firstname"] }
+          : null,
+      },
+      linked,
+      consumables,
+    };
+  }
+
+  async getComputer(id: number): Promise<Record<string, unknown>> {
+    return this.client.getItem("Computer", id);
+  }
+
+  // ===================== HELPEURS DE LIBELLÉS =====================
+
+  statusLabel(v: unknown): string {
+    return TICKET_STATUS_LABELS[Number(v)] ?? String(v ?? "—");
+  }
+  priorityLabel(v: unknown): string {
+    return PRIORITY_LABELS[Number(v)] ?? String(v ?? "—");
+  }
+  urgencyLabel(v: unknown): string {
+    return PRIORITY_LABELS[Number(v)] ?? String(v ?? "—");
+  }
+  impactLabel(v: unknown): string {
+    return IMPACT_LABELS[Number(v)] ?? String(v ?? "—");
+  }
+  typeLabel(v: unknown): string {
+    return TICKET_TYPE_LABELS[Number(v)] ?? String(v ?? "—");
+  }
+}

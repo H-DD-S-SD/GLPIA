@@ -1,0 +1,37 @@
+{
+  "name": "glpia",
+  "version": "0.1.0",
+  "description": "GLPIA - Serveur MCP complet pour GLPI (lecture/écriture sécurisée, événements, déduplication)",
+  "type": "module",
+  "main": "dist/index.js",
+  "bin": {
+    "glpia": "./dist/index.js"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "dev": "tsx src/index.ts",
+    "start": "node dist/index.js",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "test": "tsx --test test/**/*.test.ts"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "keywords": [
+    "mcp",
+    "glpi",
+    "itsm",
+    "model-context-protocol"
+  ],
+  "license": "MIT",
+  "dependencies": {
+    "dotenv": "^16.4.5",
+    "fastmcp": "^4.22.0",
+    "zod": "^3.24.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "tsx": "^4.19.0",
+    "typescript": "^5.7.0"
+  }
+}

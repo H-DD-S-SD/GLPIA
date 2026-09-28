@@ -1,0 +1,132 @@
+# GLPIA — Serveur MCP complet pour GLPI
+
+Serveur MCP (Model Context Protocol) en TypeScript permettant à un agent IA
+d'interagir avec GLPI : **lecture** riche, **écriture sécurisée par
+confirmation utilisateur** en deux temps, et **événements GLPI** injectés dans
+le contexte de l'agent avec **déduplication garantie**.
+
+## Architecture
+
+```
+Agent IA (client MCP, ex. Hermes)
+   │  MCP (tools + resources + notifications)
+   ▼
+MCP Server (FastMCP TS)
+   │  - validation args (Zod)
+   │  - approval (human-in-the-loop, 2 phases)
+   │  - journalisation / erreurs normalisées
+   ▼
+GLPI Service Layer          <-- logique métier, agnostique MCP
+   ▼
+GlpiClient                  <-- SEULE couche qui parle HTTP à GLPI (remplaçable)
+   │  GLPI 10 : /apirest.php + SessionToken
+   │  GLPI 11 : /api.php/v1 (SessionToken) ou /api.php/v2 (OAuth2)
+   ▼
+API GLPI
+
+Pipeline événementiel :
+GLPI ─▶ Collecteur (polling date_mod) ─▶ EventStore SQLite ─▶ glpi_events_pending
+      (webhook optionnel)                                      └─▶ notification MCP
+```
+
+### Responsabilités des couches
+
+| Couche | Fichiers | Rôle |
+|---|---|---|
+| MCP (outils) | `src/mcp/tools.ts` | expose les outils, validation, read-only, écritures stagées |
+| Approbation | `src/mcp/approval.ts` | 2 phases : préparation (pending) puis confirmation |
+| Description | `src/mcp/describe.ts` | résumés lisibles « avant → après » pour les boîtes de dialogue |
+| Ressources | `src/mcp/resources.ts` | tickets/timeline/événements en contexte + notification |
+| Service layer | `src/service/service.ts` | logique métier typée (tickets, users, assets…) |
+| Mapper de champs | `src/glpi/searchMap.ts` | noms lisibles → ids numériques via `/listSearchOptions` |
+| Client GLPI | `src/glpi/client.ts` | transport HTTP + auth (10/11, Session/OAuth2) + erreurs |
+| Événements | `src/events/*` | store SQLite, collecteur polling, dédup, curseur |
+
+## Sécurité des écritures (principe fondamental)
+
+Aucun outil d'écriture n'appelle GLPI directement. Chaque écriture suit un flux
+en **2 temps** :
+
+1. L'agent prépare l'action avec un outil `_plan`
+   (`glpi_add_followup_plan`, `glpi_update_ticket_plan`, ...). Le serveur
+   **ne modifie rien**, il retourne un `action_id` + un **résumé lisible**
+   de ce qui sera envoyé (champ par champ, avant → après).
+2. Après validation explicite de l'utilisateur, un seul outil exécute réellement
+   l'action : `glpi_confirm_action(action_id)`.
+
+- `glpi_cancel_action(action_id)` abandonne sans rien modifier.
+- Une action en attente **expire** (TTL configurable) si non confirmée.
+- Même si un LLM appelait un outil `_plan` « en direct », il ne produirait
+  qu'une action en attente — jamais une mutation silencieuse.
+- `glpi_pending_actions` liste les actions en attente.
+- Mode lecture seule : `GLPI_READONLY=true` désactive toutes les écritures.
+
+## Événements & déduplication
+
+- **Collecteur** : polling de `date_mod` (curseur persistant + fenêtre glissante
+  pour tolérer les écritures simultanées). Brique remplaçable par un Webhook
+  GLPI 11 sans changer le reste (mêmes événements, même dédup).
+- **Empreinte** sha256 `(itemtype, items_id, recordKey, occurred_at, type)`.
+  `INSERT OR IGNORE` garanti : jamais deux fois le même événement, même après
+  redémarrage (store SQLite persistant).
+- **Consommation** : l'agent lit `glpi_events_pending`, présente l'activité,
+  puis marque les événements consommés via `glpi_events_consume`.
+- **Notification** : quand de nouveaux événements arrivent, le serveur émet
+  `notifications/resources/updated` sur `glpi://events/pending` pour les
+  clients abonnés, afin d'injecter l'info dans le contexte de l'agent.
+
+## Configuration (fichier `.env`, voir `.env.example`)
+
+```
+GLPI_URL=                 # ex. https://glpi.lsgroup.fr (sans / final)
+GLPI_VERSION=10           # 10 (apirest.php) ou 11 (api.php/v1 ou v2)
+GLPI_APP_TOKEN=           # App-Token (Configuration > Générale > API)
+GLPI_USER_TOKEN=          # User-Token (ou GLPI_USERNAME + GLPI_PASSWORD)
+GLPI_API_V2=false         # true pour GLPI 11 /api.php/v2 (OAuth2)
+GLPI_OAUTH_CLIENT_ID=     # si API v2
+GLPI_OAUTH_CLIENT_SECRET= #
+GLPI_VERIFY_TLS=false     # false pour un GLPI intranet à CA privée
+MCP_TRANSPORT=stdio       # stdio ou httpStream
+GLPI_EVENT_POLL_INTERVAL=15
+GLPI_PENDING_TTL=300
+GLPI_READONLY=false
+```
+
+> Note TLS : le client utilise `fetch` natif Node, qui exige un certificat
+> valide. Pour un GLPI intranet à certificat autosigné, passez par un agent
+> HTTPS personnalisé (undici) dans `GlpiClient`, ou distribuez la CA interne à
+> Node.
+
+## Développement
+
+```bash
+npm install
+npm run build          # tsc -> dist/
+npm run dev            # démarre en stdio via tsx
+npm test               # tests unitaires (store, approval, collector)
+node test/smoke.mjs    # handshake MCP + outils enregistrés
+node test/integration.mjs  # flux écriture 2 temps vs faux GLPI
+```
+
+## Exemples d'outils
+
+Lecture (immédiats, `readOnlyHint`) :
+`glpi_search_tickets`, `glpi_get_ticket`, `glpi_get_ticket_timeline`,
+`glpi_get_ticket_followups`, `glpi_get_ticket_tasks`, `glpi_get_ticket_solutions`,
+`glpi_get_ticket_history`, `glpi_search_users`, `glpi_get_user`,
+`glpi_search_assets`, `glpi_search_groups`, `glpi_search_entities`,
+`glpi_search_categories`, `glpi_events_pending`
+
+Écriture (2 temps, confirmation requise) :
+`glpi_create_ticket_plan`, `glpi_update_ticket_plan`, `glpi_add_followup_plan`,
+`glpi_add_solution_plan`, `glpi_assign_ticket_plan` +
+`glpi_confirm_action` / `glpi_cancel_action` / `glpi_pending_actions`
+
+## Étapes suivantes possibles
+
+- Webhook natif GLPI 11 (latence faible) en plus du polling.
+- Routage multi-agents par ticket/groupe (tag `agent` dans l'EventStore).
+- Regroupement temporel des changements proches (anti-bruit).
+- Upload de documents via `Document` (flux multipart à brancher).
+- Montée de version wrapper : la `GlpiClient` est isolée derrière une
+  interface, remplaçable par un SDK tiers (ex. + OAuth2 GLPI 11 v2).
