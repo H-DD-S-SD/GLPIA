@@ -24,6 +24,7 @@ interface SearchOption {
 }
 
 interface OptionIndex {
+  byId: Map<number, SearchOption & { id: number }>;
   byField: Map<string, number>;
   byLabel: Map<string, number>;
   options: Array<SearchOption & { id: number }>;
@@ -48,6 +49,7 @@ export class SearchFieldMapper {
 
   private loadIndex(itemtype: string): Promise<OptionIndex> {
     return this.client.listSearchOptions(itemtype).then((raw) => {
+      const byId = new Map<number, SearchOption & { id: number }>();
       const byField = new Map<string, number>();
       const byLabel = new Map<string, number>();
       const options: Array<SearchOption & { id: number }> = [];
@@ -55,6 +57,7 @@ export class SearchFieldMapper {
         const id = opt.id ?? Number(idStr);
         if (!Number.isFinite(id)) continue;
         options.push({ ...opt, id });
+        if (!byId.has(id)) byId.set(id, { ...opt, id });
         if (opt.field) byField.set(norm(opt.field), id);
         if (opt.uid) byField.set(norm(opt.uid), id);
         // id numérique direct aussi résoluble ("12" -> 12)
@@ -64,7 +67,7 @@ export class SearchFieldMapper {
           if (!byLabel.has(k)) byLabel.set(k, id); // premier gagnant
         }
       }
-      return { byField, byLabel, options };
+      return { byId, byField, byLabel, options };
     });
   }
 
@@ -115,6 +118,17 @@ export class SearchFieldMapper {
       if (id !== null) out.push(id);
     }
     return out;
+  }
+
+  /**
+   * Nom de champ GLPI porté par un id d'option de recherche, ou null.
+   * Sert à donner un sens aux colonnes numériques des réponses `search/*`
+   * (`{"4": 123}` → `users_id_recipient`) avant résolution des libellés.
+   */
+  async fieldNameById(itemtype: string, id: number): Promise<string | null> {
+    const idx = await this.loader(itemtype);
+    const opt = idx.byId.get(id);
+    return opt?.field ?? opt?.uid ?? opt?.name ?? null;
   }
 
   invalidate(itemtype?: string): void {

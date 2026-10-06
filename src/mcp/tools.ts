@@ -4,7 +4,7 @@ import type { GlpiService } from "../service/service.js";
 import type { ApprovalStore } from "./approval.js";
 import type { EventStore } from "../events/store.js";
 import type { ResolvedConfig } from "../config.js";
-import { TicketUserType } from "../glpi/types.js";
+import { TicketUserType, type TicketRef } from "../glpi/types.js";
 import { GlpiError } from "../glpi/errors.js";
 import {
   describeAssignment,
@@ -12,6 +12,8 @@ import {
   describeSolution,
   describeTicketChange,
   formatLines,
+  type AssignmentLabeler,
+  type ValueLabeler,
 } from "./describe.js";
 
 export interface ToolDeps {
@@ -332,7 +334,8 @@ export function registerTools(server: FastMCP, deps: ToolDeps): void {
       const current = await service.getTicket(args.id);
       const fields: Record<string, unknown> = { ...args.fields } as Record<string, unknown>;
       if (typeof fields.status === "string") fields.status = STATUS_ENUM[fields.status];
-      const { lines, summary } = await describeTicketChange(service, current, fields);
+      const valueLabel = await makeValueLabeler(service, current, fields);
+      const { lines, summary } = await describeTicketChange(service, current, fields, valueLabel);
       const view = approval.stage({
         kind: "ticket.update",
         summary: `${summary} ?`,
@@ -357,11 +360,12 @@ export function registerTools(server: FastMCP, deps: ToolDeps): void {
       if (ro) return json({ error: "READONLY", message: "Serveur en lecture seule" });
       const t = args.type === "requester" ? TicketUserType.REQUESTER : TicketUserType.ASSIGNEE;
       const current = await service.getTicket(args.ticket_id);
+      const assignLabel = await makeAssignmentLabeler(service, current, args.users_id ?? [], args.groups_id ?? []);
       const { lines, summary } = describeAssignment(current, {
         users_id: args.users_id,
         groups_id: args.groups_id,
         type: t,
-      });
+      }, assignLabel);
       const view = approval.stage({
         kind: "ticket.assign",
         summary: `${summary} ?`,
@@ -439,3 +443,67 @@ const STATUS_ENUM: Record<string, number> = {
   solved: 5,
   closed: 6,
 };
+
+/**
+ * Prépare le rendu des libellés d'une assignation : « 123 — rdupont (Robin
+ * DUPONT) » plutôt qu'un identifiant nu dans la boîte de confirmation. Les
+ * libellés sont résolus AVANT le rendu (les descripteurs sont synchrones) ;
+ * un identifiant non résolu reste affiché tel quel.
+ */
+async function makeAssignmentLabeler(
+  service: GlpiService,
+  current: TicketRef,
+  userIds: number[],
+  groupIds: number[],
+): Promise<AssignmentLabeler> {
+  const fromId =
+    typeof current.users_id_assign === "number"
+      ? current.users_id_assign
+      : typeof current.users_id_recipient === "number"
+        ? current.users_id_recipient
+        : null;
+  const [userLabels, groupLabels, fromLabel] = await Promise.all([
+    service.resolver.labels("User", userIds),
+    service.resolver.labels("Group", groupIds),
+    fromId ? service.resolver.label("User", fromId) : Promise.resolve(null),
+  ]);
+  const users = new Map<number, string>(userIds.map((id, i) => [id, userLabels[i] ?? ""]));
+  const groups = new Map<number, string>(groupIds.map((id, i) => [id, groupLabels[i] ?? ""]));
+  return (itemtype, ids) => {
+    const list = Array.isArray(ids) ? ids : ids === null || ids === undefined ? [] : [ids];
+    if (list.length === 0) return "Aucun";
+    return list
+      .map((id) => {
+        const resolved =
+          (itemtype === "User" ? users.get(id) : groups.get(id)) ||
+          (itemtype === "User" && id === fromId ? fromLabel : null);
+        return resolved ? `${id} — ${resolved}` : String(id);
+      })
+      .join(", ");
+  };
+}
+
+/**
+ * Prépare le rendu des libellés d'une modification de ticket : une catégorie
+ * ITIL s'affiche par son nom (« 7 — Application(s) constructeur > DBS ») et
+ * non par son identifiant.
+ */
+async function makeValueLabeler(
+  service: GlpiService,
+  current: TicketRef,
+  updates: Record<string, unknown>,
+): Promise<ValueLabeler> {
+  const newId = typeof updates.itilcategories_id === "number" ? updates.itilcategories_id : null;
+  const curId = typeof current.itilcategories_id === "number" ? current.itilcategories_id : null;
+  const [newLabel, curLabel] = await Promise.all([
+    newId ? service.resolver.label("ITILCategory", newId) : Promise.resolve(null),
+    curId ? service.resolver.label("ITILCategory", curId) : Promise.resolve(null),
+  ]);
+  return (field, value) => {
+    if (field !== "itilcategories_id") return null;
+    const n = Number(value);
+    if (newId !== null && n === newId && newLabel) return `${n} — ${newLabel}`;
+    if (curId !== null && n === curId && curLabel) return `${n} — ${curLabel}`;
+    return null;
+  };
+}

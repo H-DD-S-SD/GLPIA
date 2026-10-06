@@ -26,6 +26,7 @@ const glpi = createServer((req, res) => {
     hits.push({ method: req.method, path, body: body || undefined });
     const send = (code, obj) => { res.writeHead(code, { "Content-Type": "application/json" }); res.end(JSON.stringify(obj)); };
     if (req.method === "POST" && path.endsWith("/initSession")) return send(200, { session_token: "tok" });
+    if (req.method === "GET" && path.startsWith("/apirest.php/User/1")) return send(200, { id: 1, name: "rdupont", firstname: "Robin", realname: "DUPONT" });
     if (req.method === "GET" && path.startsWith("/apirest.php/Ticket/123/")) return send(200, []);
     if (req.method === "GET" && path.startsWith("/apirest.php/listSearchOptions/")) return send(200, SEARCHOPTS);
     if (req.method === "GET" && /\/apirest\.php\/Ticket\/123(\?|$)/.test(path)) return send(200, TICKET);
@@ -85,6 +86,18 @@ const hardTimeout = setTimeout(() => { log("TIMEOUT GLOBAL"); child.kill(); glpi
 try {
   await send("initialize", { protocolVersion: "2026-07-28", capabilities: {}, clientInfo: { name: "itg", version: "1.0" } });
   child.stdin.write(JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }) + "\n");
+
+  // --- 0) Résolution des identifiants + cache de lecture ---
+  const t1 = await callTool("glpi_get_ticket", { id: 123 });
+  log("ticket : users_id_recipient=" + t1.users_id_recipient + " → " + t1.users_id_recipient_name);
+  if (t1.users_id_recipient !== 1) throw new Error("l'identifiant brut a disparu de la réponse");
+  if (t1.users_id_recipient_name !== "rdupont (Robin DUPONT)") {
+    throw new Error("identifiant utilisateur non résolu : " + t1.users_id_recipient_name);
+  }
+  await callTool("glpi_get_ticket", { id: 123 }); // seconde lecture : doit venir du cache
+  const ticketGets = hits.filter((h) => /\/apirest\.php\/Ticket\/123(\?|$)/.test(h.path)).length;
+  log("GET /Ticket/123 pour 2 lectures (attendu : 1 grâce au cache) : " + ticketGets);
+  if (ticketGets !== 1) throw new Error("cache de lecture inopérant (appels=" + ticketGets + ")");
 
   // --- 1) Plan un suivi ---
   const plan = await callTool("glpi_add_followup_plan", { ticket_id: 123, content: "Bonjour, nous avons effectué les vérifications." });

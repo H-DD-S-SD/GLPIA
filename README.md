@@ -38,9 +38,54 @@ GLPI ─▶ Collecteur (polling date_mod) ─▶ EventStore SQLite ─▶ glpi_e
 | Description | `src/mcp/describe.ts` | résumés lisibles « avant → après » pour les boîtes de dialogue |
 | Ressources | `src/mcp/resources.ts` | tickets/timeline/événements en contexte + notification |
 | Service layer | `src/service/service.ts` | logique métier typée (tickets, users, assets…) |
+| Résolution des noms | `src/glpi/resolve.ts` | identifiants GLPI → libellés (`users_id` + `users_id_name`), cache dédié |
 | Mapper de champs | `src/glpi/searchMap.ts` | noms lisibles → ids numériques via `/listSearchOptions` |
-| Client GLPI | `src/glpi/client.ts` | transport HTTP + auth (10/11, Session/OAuth2) + erreurs |
+| Client GLPI | `src/glpi/client.ts` | transport HTTP + auth (10/11, Session/OAuth2) + erreurs + cache de lecture |
 | Événements | `src/events/*` | store SQLite, collecteur polling, dédup, curseur |
+
+## Résolution des identifiants (contexte lisible)
+
+Toute réponse de lecture garde **l'intégralité des données GLPI** et reçoit en
+plus un champ frère suffixé `_name` à côté de chaque identifiant résoluble :
+
+```json
+{
+  "id": 123,
+  "users_id_recipient": 1,
+  "users_id_recipient_name": "rdupont (Robin DUPONT)",
+  "itilcategories_id": 7,
+  "itilcategories_id_name": "Application(s) constructeur > DBS",
+  "entities_id": 3,
+  "entities_id_name": "CAR LOVERS > PORSCHE ROUEN"
+}
+```
+
+- Libellé d'un utilisateur : `login (Prénom NOM)` — le login sert à retrouver le
+  compte LDAP / l'adresse mail.
+- Groupes, entités et catégories ITIL sont résolus par leur nom (chemin complet
+  pour entités/catégories) ; les listes déroulantes d'actifs (localisation,
+  état, fabricant, type de poste…) également.
+- Les colonnes numériques des réponses `search/*` (`"4"`, `"5"`…) sont
+  identifiées via `/listSearchOptions` puis résolues de la même façon.
+- Les rattachements polymorphes (`items_id` + `itemtype`) ne sont **pas**
+  devinés : leur cible dépend du champ voisin.
+- Résolution *best effort* : une cible inaccessible est simplement laissée sous
+  forme d'identifiant, sans faire échouer la lecture.
+- Les boîtes de confirmation affichent aussi les noms (`123 — rdupont (Robin
+  DUPONT)`) au lieu d'identifiants nus.
+
+## Cache de lecture
+
+- `GLPI_CACHE_TTL` (secondes, défaut `30`) : une même lecture (même endpoint,
+  mêmes paramètres) n'est pas rejouée dans la fenêtre. `0` désactive le cache.
+- Couvre les fiches (`Ticket/1`), les sous-éléments (suivis, tâches…), les
+  options de recherche et les libellés d'utilisateurs/groupes.
+- **Toute écriture vide le cache** : après une confirmation, la lecture suivante
+  repart de GLPI (aucune lecture périmée).
+- Les objets rendus sont des **copies** : l'enrichissement ne pollue pas le cache.
+- Le collecteur d'événements bypasse volontairement le cache (il doit voir
+  chaque nouvelle modification) ; il désactive aussi l'enrichissement sur son
+  lot de 200 tickets pour ne pas multiplier les appels.
 
 ## Sécurité des écritures (principe fondamental)
 
@@ -89,6 +134,7 @@ GLPI_VERIFY_TLS=false     # false pour un GLPI intranet à CA privée
 MCP_TRANSPORT=stdio       # stdio ou httpStream
 GLPI_EVENT_POLL_INTERVAL=15
 GLPI_PENDING_TTL=300
+GLPI_CACHE_TTL=30          # TTL du cache de lecture (s), 0 = désactivé
 GLPI_READONLY=false
 ```
 
@@ -103,7 +149,7 @@ GLPI_READONLY=false
 npm install
 npm run build          # tsc -> dist/
 npm run dev            # démarre en stdio via tsx
-npm test               # tests unitaires (store, approval, collector)
+npm test               # tests unitaires (store, approval, collector, résolution, cache)
 node test/smoke.mjs    # handshake MCP + outils enregistrés
 node test/integration.mjs  # flux écriture 2 temps vs faux GLPI
 ```

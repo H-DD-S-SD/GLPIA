@@ -32,6 +32,7 @@ const EnvSchema = z.object({
   GLPI_EVENT_POLL_INTERVAL: z.coerce.number().int().min(0).default(15),
   GLPI_EVENT_LOOKBACK: z.coerce.number().int().min(0).default(30),
   GLPI_PENDING_TTL: z.coerce.number().int().min(10).default(300),
+  GLPI_CACHE_TTL: z.coerce.number().int().min(0).default(30),
   GLPI_READONLY: Bool(false),
 });
 
@@ -47,6 +48,8 @@ export interface ResolvedConfig {
     /** Préfixe d'endpoint API REST. */
     apiPrefix: string;
     authMode: GlpiAuthMode;
+    /** Durée de vie du cache de lecture (secondes) ; 0 = cache désactivé. */
+    readCacheTtlSec: number;
   };
   mcp: {
     transport: "stdio" | "httpStream";
@@ -93,6 +96,7 @@ export function loadConfig(overrides: Partial<GlpiConfig> = {}): ResolvedConfig 
       verifyTls: env.GLPI_VERIFY_TLS,
       apiPrefix,
       authMode,
+      readCacheTtlSec: env.GLPI_CACHE_TTL,
     },
     mcp: {
       transport: env.MCP_TRANSPORT,

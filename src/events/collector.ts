@@ -24,6 +24,19 @@ export interface EventCollectorOptions {
  * Webhook natif GLPI 11 sans toucher au store ni à l'injection (même format
  * d'événement, même déduplication).
  */
+/** Normalise une date GLPI ("2026-09-28 17:03:55", déjà heure locale serveur)
+ * en ISO UTC pour comparer avec new Date().toISOString(). */
+export function glpiDateToIso(glpi: string): string {
+  if (!glpi) return "";
+  // GLPI renvoie "YYYY-MM-DD HH:MM:SS" en heure LOCALE du serveur GLPI
+  // (ici Europe/Paris, même fuseau que ce serveur MCP). On parse donc en
+  // local, pas en UTC : new Date("2026-09-28 17:06:25") = heure locale.
+  const m = /^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2})/.exec(glpi);
+  if (!m) return glpi;
+  const d = new Date(`${m[1]}T${m[2]}`); // interprétation locale
+  return Number.isNaN(d.getTime()) ? glpi : d.toISOString();
+}
+
 export class GlpiEventCollector {
   private timer: NodeJS.Timeout | null = null;
 
@@ -55,19 +68,22 @@ export class GlpiEventCollector {
     const cursor = baseCursor && baseCursor < lookbackIso ? baseCursor : lookbackIso;
 
     // Tickets modifiés depuis (curseur - lookback).
+    // enrich:false — la collecte ne se sert que des identifiants bruts ; résoudre
+    // les libellés de 200 lignes à chaque passe multiplierait les appels GLPI.
     const tickets = await this.service.searchTickets({
       dateSince: cursor,
       limit: 200,
+      enrich: false,
     });
 
     const events: GlpiEvent[] = [];
     const isNew = (iso: string) => iso.length > 0 && iso > baseCursor;
 
     for (const t of tickets) {
-      const id = Number(t["id"]);
+      const id = Number(t["id"] ?? t["2"]);
       if (!Number.isFinite(id)) continue;
 
-      const occurred = String(t["date_mod"] ?? "");
+      const occurred = glpiDateToIso(String(t["date_mod"] ?? t["19"] ?? ""));
       if (occurred) {
         events.push({
           type: "ticket.modified",
@@ -77,20 +93,20 @@ export class GlpiEventCollector {
           recordKey: `ticket:${id}:mod`,
           occurred_at: occurred,
           payload: {
-            status: t["status"],
-            priority: t["priority"],
-            type: t["type"],
-            name: t["name"],
-            category: t["itilcategories_id"],
+            status: t["status"] ?? t["12"],
+            priority: t["priority"] ?? t["3"],
+            type: t["type"] ?? t["14"],
+            name: t["name"] ?? t["1"],
+            category: t["itilcategories_id"] ?? t["31"],
           },
         });
       }
 
       // Suivis récents (date_mod du suivi > dernier vu).
       try {
-        const fups = await this.service.getFollowups(id);
+        const fups = await this.service.getFollowups(id, false);
         for (const f of fups) {
-          const fd = String(f["date_mod"] ?? f["date"] ?? "");
+          const fd = glpiDateToIso(String(f["date_mod"] ?? f["date"] ?? ""));
           const fid = Number(f["id"]);
           if (!isNew(fd)) continue;
           events.push({
@@ -113,9 +129,9 @@ export class GlpiEventCollector {
 
       // Solutions récentes.
       try {
-        const sols = await this.service.getSolutions(id);
+        const sols = await this.service.getSolutions(id, false);
         for (const s of sols) {
-          const sd = String(s["date_mod"] ?? s["date"] ?? "");
+          const sd = glpiDateToIso(String(s["date_mod"] ?? s["date"] ?? ""));
           const sid = Number(s["id"]);
           if (!isNew(sd)) continue;
           events.push({

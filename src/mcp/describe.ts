@@ -9,6 +9,19 @@ export interface ChangeLine {
 }
 
 /**
+ * Rend un libellé lisible pour une valeur de champ (ex. `itilcategories_id: 7`
+ * → « Application(s) constructeur > DBS »). Retourne null si le champ/valeur
+ * n'est pas résolvable : l'appelant garde alors la valeur brute.
+ */
+export type ValueLabeler = (field: string, value: unknown) => string | null;
+
+/** Rend un libellé pour un ou plusieurs identifiants d'utilisateur/groupe. */
+export type AssignmentLabeler = (
+  itemtype: "User" | "Group",
+  ids: number[] | number | null | undefined,
+) => string;
+
+/**
  * Construit la description lisible (ancien → nouveau) d'une modification de
  * ticket, destinée à la boîte de confirmation. Ne requiert aucun appel GLPI
  * autre que la lecture du ticket courant (pour l'« avant »).
@@ -17,8 +30,14 @@ export async function describeTicketChange(
   service: GlpiService,
   current: TicketRef,
   updates: Record<string, unknown>,
+  valueLabel?: ValueLabeler,
 ): Promise<{ lines: ChangeLine[]; summary: string }> {
   const lines: ChangeLine[] = [];
+  /** Valeur affichée : libellé résolu si disponible, sinon valeur brute. */
+  const show = (field: string, value: unknown): string => {
+    if (value === undefined || value === null) return "—";
+    return valueLabel?.(field, value) ?? String(value);
+  };
 
   if ("status" in updates) {
     lines.push({
@@ -61,12 +80,19 @@ export async function describeTicketChange(
   if ("content" in updates) {
     lines.push({ field: "Description", from: "—", to: String(updates.content).slice(0, 120) });
   }
+  if ("itilcategories_id" in updates) {
+    lines.push({
+      field: "Catégorie",
+      from: show("itilcategories_id", current.itilcategories_id),
+      to: show("itilcategories_id", updates.itilcategories_id),
+    });
+  }
   for (const k of Object.keys(updates)) {
-    if (!["status", "priority", "urgency", "impact", "type", "name", "content"].includes(k)) {
+    if (!["status", "priority", "urgency", "impact", "type", "name", "content", "itilcategories_id"].includes(k)) {
       lines.push({
         field: k,
-        from: current[k] === undefined || current[k] === null ? "—" : String(current[k]),
-        to: updates[k] === undefined || updates[k] === null ? "—" : String(updates[k]),
+        from: show(k, current[k]),
+        to: show(k, updates[k]),
       });
     }
   }
@@ -75,18 +101,27 @@ export async function describeTicketChange(
   return { lines, summary };
 }
 
+/** Libellé par défaut : identifiants bruts (comportement historique). */
+const rawAssignmentLabel: AssignmentLabeler = (_itemtype, ids) =>
+  Array.isArray(ids) ? ids.join(", ") : ids === null || ids === undefined ? "Aucun" : String(ids);
+
 /** Décrit une assignation : liste d'utilisateurs ou de groupes. */
 export function describeAssignment(
   current: TicketRef,
   body: { users_id?: number[]; groups_id?: number[]; type?: number },
+  label: AssignmentLabeler = rawAssignmentLabel,
 ): { lines: ChangeLine[]; summary: string } {
   const lines: ChangeLine[] = [];
   const kind = body.type === TicketUserType.REQUESTER ? "demandeur" : "technicien(s)";
   if (body.users_id?.length) {
-    lines.push({ field: `Nouveau(x) ${kind}`, from: `${current.users_id_assign ?? current.users_id_recipient ?? "Aucun"}`, to: body.users_id.join(", ") });
+    lines.push({
+      field: `Nouveau(x) ${kind}`,
+      from: label("User", (current.users_id_assign ?? current.users_id_recipient) as number | null | undefined),
+      to: label("User", body.users_id),
+    });
   }
   if (body.groups_id?.length) {
-    lines.push({ field: "Groupe(s)", from: "—", to: body.groups_id.join(", ") });
+    lines.push({ field: "Groupe(s)", from: "—", to: label("Group", body.groups_id) });
   }
   return { lines, summary: `Modifier l'assignation du ticket #${current.id}` };
 }

@@ -1,6 +1,9 @@
 import type { ResolvedConfig } from "../config.js";
 import { GlpiError, GlpiNotConfiguredError, httpErrorFrom } from "./errors.js";
 
+/** Plafond d'entrées du cache de lecture (vidé au-delà). */
+const MAX_READ_CACHE_ENTRIES = 5000;
+
 /**
  * Client REST GLPI générique — c'est la SEULE couche qui parle HTTP à GLPI.
  *
@@ -22,18 +25,22 @@ export class GlpiClient {
   private readonly oauthClientId: string;
   private readonly oauthClientSecret: string;
   private readonly oauthTokenUrl: string;
+  private readonly cacheTtlMs: number;
   private timeoutMs = 15000;
 
   private sessionToken: string | null = null;
   private accessToken: string | null = null;
   /** Profil GLPI à activer après initSession (droits admin requis pour la search). */
   private profileElevated = false;
+  /** Cache des lectures (getItem/getSubItems/listSearchOptions), par requête. */
+  private readCache = new Map<string, { at: number; value: unknown }>();
 
   constructor(cfg: ResolvedConfig) {
     this.url = cfg.glpi.url;
     this.prefix = cfg.glpi.apiPrefix;
     this.verifyTls = cfg.glpi.verifyTls;
     this.authMode = cfg.glpi.authMode;
+    this.cacheTtlMs = Math.max(0, cfg.glpi.readCacheTtlSec) * 1000;
     this.appToken = cfg.env.GLPI_APP_TOKEN;
     this.userToken = cfg.env.GLPI_USER_TOKEN;
     this.username = cfg.env.GLPI_USERNAME;
@@ -243,10 +250,57 @@ export class GlpiClient {
 
   // ===== API brutes exposées à la service layer =====
 
-  async getItem(itemtype: string, id: number, params?: Record<string, string | number>): Promise<Record<string, unknown>> {
+  /**
+   * Évite de rejouer une lecture identique (mêmes endpoint/paramètres) dans la
+   * fenêtre de TTL. La valeur est CLONÉE à l'écriture et à la lecture : les
+   * appelants enrichissent les objets en place, sans quoi le cache serait
+   * pollué par leurs modifications.
+   */
+  private cacheGet<T>(key: string): T | undefined {
+    if (this.cacheTtlMs <= 0) return undefined;
+    const hit = this.readCache.get(key);
+    if (!hit) return undefined;
+    if (Date.now() - hit.at >= this.cacheTtlMs) {
+      this.readCache.delete(key);
+      return undefined;
+    }
+    return structuredClone(hit.value) as T;
+  }
+
+  private cacheSet(key: string, value: unknown): void {
+    if (this.cacheTtlMs <= 0) return;
+    if (this.readCache.size >= MAX_READ_CACHE_ENTRIES) this.readCache.clear();
+    this.readCache.set(key, { at: Date.now(), value: structuredClone(value) });
+  }
+
+  /**
+   * Toute écriture invalide l'ensemble du cache : le serveur vient de changer
+   * d'état, une lecture en cache serait périmée au moment de la confirmation.
+   */
+  private invalidateReadCache(): void {
+    this.readCache.clear();
+  }
+
+  /** Nombre d'entrées en cache (diagnostic). */
+  get readCacheSize(): number {
+    return this.readCache.size;
+  }
+
+  async getItem(
+    itemtype: string,
+    id: number,
+    params?: Record<string, string | number>,
+    opts: { cache?: boolean } = {},
+  ): Promise<Record<string, unknown>> {
     const p = new URLSearchParams();
     if (params) for (const [k, v] of Object.entries(params)) p.set(k, String(v));
-    return this.request<Record<string, unknown>>("GET", `${itemtype}/${id}`, { params: p });
+    const useCache = opts.cache !== false;
+    const key = `GET ${itemtype}/${id}?${p.toString()}`;
+    const cached = useCache ? this.cacheGet<Record<string, unknown>>(key) : undefined;
+    if (cached !== undefined) return cached;
+    const value = await this.request<Record<string, unknown>>("GET", `${itemtype}/${id}`, { params: p });
+    if (useCache) this.cacheSet(key, value);
+    return value;
   }
 
   async getSubItems(
@@ -254,24 +308,36 @@ export class GlpiClient {
     id: number,
     subitemtype: string,
     params?: Record<string, string | number>,
+    opts: { cache?: boolean } = {},
   ): Promise<Array<Record<string, unknown>>> {
     const p = new URLSearchParams();
     if (params) for (const [k, v] of Object.entries(params)) p.set(k, String(v));
+    const useCache = opts.cache !== false;
+    const key = `GET ${itemtype}/${id}/${subitemtype}?${p.toString()}`;
+    const cached = useCache ? this.cacheGet<Array<Record<string, unknown>>>(key) : undefined;
+    if (cached !== undefined) return cached;
     const r = await this.request<Array<Record<string, unknown>>>(
       "GET",
       `${itemtype}/${id}/${subitemtype}`,
       { params: p },
     );
-    return Array.isArray(r) ? r : [r];
+    const rows = Array.isArray(r) ? r : [r];
+    if (useCache) this.cacheSet(key, rows);
+    return rows;
   }
 
   async listSearchOptions(itemtype: string): Promise<Record<string, { id?: number; name?: string; field?: string; uid?: string }>> {
+    const key = `GET listSearchOptions/${itemtype}`;
+    const cached = this.cacheGet<Record<string, { id?: number; name?: string; field?: string; uid?: string }>>(key);
+    if (cached !== undefined) return cached;
     const r = await this.request<Record<string, { id?: number; name?: string; field?: string; uid?: string }>>(
       "GET",
       `listSearchOptions/${itemtype}`,
       { params: new URLSearchParams({ raw: "1" }) },
     );
-    return r || {};
+    const value = r || {};
+    this.cacheSet(key, value);
+    return value;
   }
 
   async search(
@@ -298,16 +364,22 @@ export class GlpiClient {
   }
 
   async addItem(itemtype: string, items: Array<Record<string, unknown>>): Promise<Array<{ id: number }>> {
-    return this.request<Array<{ id: number }>>("POST", `${itemtype}`, { body: items });
+    const r = await this.request<Array<{ id: number }>>("POST", `${itemtype}`, { body: items });
+    this.invalidateReadCache();
+    return r;
   }
 
   async updateItem(itemtype: string, id: number, fields: Record<string, unknown>): Promise<{ id: number }> {
-    return this.request<{ id: number }>("PUT", `${itemtype}/${id}`, { body: fields });
+    const r = await this.request<{ id: number }>("PUT", `${itemtype}/${id}`, { body: fields });
+    this.invalidateReadCache();
+    return r;
   }
 
   async deleteItem(itemtype: string, id: number, purge = false): Promise<unknown> {
     const p = new URLSearchParams({ force_purge: purge ? "1" : "0" });
-    return this.request("DELETE", `${itemtype}/${id}`, { params: p });
+    const r = await this.request("DELETE", `${itemtype}/${id}`, { params: p });
+    this.invalidateReadCache();
+    return r;
   }
 
   async uploadDocument(name: string, filename: string): Promise<{ id: number }> {

@@ -1,6 +1,7 @@
 import type { GlpiClient } from "../glpi/client.js";
 import type { ResolvedConfig } from "../config.js";
 import { SearchFieldMapper, TICKET_FIELD_ALIASES } from "../glpi/searchMap.js";
+import { enrichInPlace, NameResolver } from "../glpi/resolve.js";
 import {
   IMPACT_LABELS,
   PRIORITY_LABELS,
@@ -15,7 +16,7 @@ import {
 export interface SearchCriterion {
   /** Nom de champ lisible, id numérique, ou libellé. */
   field: string | number;
-  searchtype?: "contains" | "equals" | "notequals" | "is" | "isnot" | "under" | "notunder";
+  searchtype?: "contains" | "equals" | "notequals" | "is" | "isnot" | "under" | "notunder" | "morethan" | "lessthan";
   value: string | number;
   link?: "AND" | "OR" | "AND NOT" | "OR NOT";
 }
@@ -33,6 +34,12 @@ export interface TicketSearchOptions {
   sort?: string;
   order?: "ASC" | "DESC";
   criteria?: SearchCriterion[];
+  /**
+   * Résolution des identifiants en libellés (champs frères `<champ>_name`).
+   * Actif par défaut — le collecteur d'événements le désactive pour ne pas
+   * multiplier les appels GLPI sur un lot de 200 tickets.
+   */
+  enrich?: boolean;
 }
 
 /**
@@ -44,22 +51,56 @@ export interface TicketSearchOptions {
  */
 export class GlpiService {
   readonly fields: SearchFieldMapper;
+  readonly resolver: NameResolver;
 
   constructor(
     readonly client: GlpiClient,
     readonly cfg: ResolvedConfig,
   ) {
     this.fields = new SearchFieldMapper(client);
+    this.resolver = new NameResolver(client);
+  }
+
+  /**
+   * Résout EN PLACE les identifiants de la réponse (champs frères `<champ>_name`)
+   * sans rien retirer : l'appelant conserve l'intégralité des données GLPI.
+   * Best effort : une cible inaccessible est simplement laissée en identifiant.
+   */
+  private async enrich<T>(value: T): Promise<T> {
+    await enrichInPlace(this.resolver, value);
+    return value;
+  }
+
+  /**
+   * Idem pour une réponse de `search/*`, dont les colonnes sont indexées par
+   * l'identifiant numérique de l'option de recherche (`"4"`, `"5"`, `"19"`…) :
+   * on rétablit d'abord le nom de champ, puis on résout les identifiants.
+   */
+  private async enrichSearchRows<T extends Array<Record<string, unknown>>>(itemtype: string, rows: T): Promise<T> {
+    const ids = new Set<number>();
+    for (const r of rows) {
+      for (const k of Object.keys(r)) if (/^\d+$/.test(k)) ids.add(Number(k));
+    }
+    const byKey = new Map<string, string>();
+    await Promise.all(
+      [...ids].map(async (id) => {
+        const name = await this.fields.fieldNameById(itemtype, id).catch(() => null);
+        if (name) byKey.set(String(id), name);
+      }),
+    );
+    await enrichInPlace(this.resolver, rows, (key) => byKey.get(key) ?? null);
+    return rows;
   }
 
   // ===================== LECTURE =====================
 
   async getTicket(id: number, opts: { withIncidents?: boolean } = {}): Promise<TicketRef> {
-    return (await this.client.getItem("Ticket", id, {
+    const ticket = (await this.client.getItem("Ticket", id, {
       with_documents: 0,
       with_contracts: 0,
       with_softwares: 0,
     })) as TicketRef;
+    return this.enrich(ticket);
   }
 
   async searchTickets(opts: TicketSearchOptions = {}): Promise<Array<Record<string, unknown>>> {
@@ -89,7 +130,13 @@ export class GlpiService {
       criteria.push({ field: "date", searchtype: "is", value: opts.dateFrom, link: criteria.length ? "AND" : undefined });
     }
     if (opts.dateSince) {
-      criteria.push({ field: "date_mod", searchtype: "is", value: opts.dateSince, link: criteria.length ? "AND" : undefined });
+      // GLPI attend le format "YYYY-MM-DD HH:MM:SS" et un opérateur >.
+      criteria.push({
+        field: "date_mod",
+        searchtype: "morethan",
+        value: opts.dateSince.replace("T", " ").replace(/(\.\d+)?Z$/, "").replace(/([+-]\d{2}:\d{2})$/, ""),
+        link: criteria.length ? "AND" : undefined,
+      });
     }
 
     const resolved = (await Promise.all(
@@ -108,32 +155,37 @@ export class GlpiService {
     );
     const sortId = opts.sort ? await this.fields.resolveFieldId("Ticket", TICKET_FIELD_ALIASES[opts.sort.toLowerCase()] ?? opts.sort) : undefined;
 
-    return this.client.search("Ticket", resolved, {
+    const rows = await this.client.search("Ticket", resolved, {
       forcedisplay,
       range: `0-${(opts.limit ?? 50) - 1}`,
       sort: sortId ?? undefined,
       order: opts.order ?? "DESC",
     });
+    return opts.enrich === false ? rows : this.enrichSearchRows("Ticket", rows);
   }
 
-  async getFollowups(ticketId: number): Promise<Array<Record<string, unknown>>> {
-    return this.client.getSubItems("Ticket", ticketId, "ITILFollowup");
+  async getFollowups(ticketId: number, enrich = true): Promise<Array<Record<string, unknown>>> {
+    const rows = await this.client.getSubItems("Ticket", ticketId, "ITILFollowup");
+    return enrich ? this.enrich(rows) : rows;
   }
 
-  async getTasks(ticketId: number): Promise<Array<Record<string, unknown>>> {
-    return this.client.getSubItems("Ticket", ticketId, "TicketTask");
+  async getTasks(ticketId: number, enrich = true): Promise<Array<Record<string, unknown>>> {
+    const rows = await this.client.getSubItems("Ticket", ticketId, "TicketTask");
+    return enrich ? this.enrich(rows) : rows;
   }
 
-  async getSolutions(ticketId: number): Promise<Array<Record<string, unknown>>> {
-    return this.client.getSubItems("Ticket", ticketId, "ITILSolution");
+  async getSolutions(ticketId: number, enrich = true): Promise<Array<Record<string, unknown>>> {
+    const rows = await this.client.getSubItems("Ticket", ticketId, "ITILSolution");
+    return enrich ? this.enrich(rows) : rows;
   }
 
-  async getDocuments(ticketId: number): Promise<Array<Record<string, unknown>>> {
-    return this.client.getSubItems("Ticket", ticketId, "Document_Item");
+  async getDocuments(ticketId: number, enrich = true): Promise<Array<Record<string, unknown>>> {
+    const rows = await this.client.getSubItems("Ticket", ticketId, "Document_Item");
+    return enrich ? this.enrich(rows) : rows;
   }
 
   async getValidations(ticketId: number): Promise<Array<Record<string, unknown>>> {
-    return this.client.getSubItems("Ticket", ticketId, "Ticket_Validation");
+    return this.enrich(await this.client.getSubItems("Ticket", ticketId, "Ticket_Validation"));
   }
 
   /**
@@ -142,10 +194,10 @@ export class GlpiService {
    */
   async getTimeline(ticketId: number): Promise<TimelineItem[]> {
     const [fups, tasks, sols, docs] = await Promise.all([
-      this.getFollowups(ticketId),
-      this.getTasks(ticketId),
-      this.getSolutions(ticketId),
-      this.getDocuments(ticketId),
+      this.getFollowups(ticketId, false),
+      this.getTasks(ticketId, false),
+      this.getSolutions(ticketId, false),
+      this.getDocuments(ticketId, false),
     ]);
     const items: TimelineItem[] = [];
     for (const f of fups)
@@ -157,12 +209,12 @@ export class GlpiService {
     for (const d of docs)
       items.push({ ...(d as unknown as TimelineItem), kind: "document", heading: "Document" });
     items.sort((a, b) => String(a.date ?? "").localeCompare(String(b.date ?? "")));
-    return items;
+    return this.enrich(items);
   }
 
   async getHistory(ticketId: number): Promise<LogEntry[]> {
     const r = await this.client.getSubItems("Ticket", ticketId, "Log");
-    return r as unknown as LogEntry[];
+    return this.enrich(r as unknown as LogEntry[]);
   }
 
   // ===================== RECHERCHES GÉNÉRIQUES =====================
@@ -181,15 +233,15 @@ export class GlpiService {
       link: c.link,
     })))).filter((c) => c.field !== null) as Array<{ field: number; searchtype: string; value: string; link?: "AND" | "OR" | "AND NOT" | "OR NOT" }>;
     const forced = await this.fields.resolveForcedDisplay("User", ["id", "name", "realname", "firstname", "email"]);
-    return this.client.search("User", resolved, { forcedisplay: forced, range: `0-${limit - 1}` });
+    return this.enrichSearchRows("User", await this.client.search("User", resolved, { forcedisplay: forced, range: `0-${limit - 1}` }));
   }
 
   async getUser(id: number): Promise<Record<string, unknown>> {
-    return this.client.getItem("User", id);
+    return this.enrich(await this.client.getItem("User", id));
   }
 
   async getGroup(id: number): Promise<Record<string, unknown>> {
-    return this.client.getItem("Group", id);
+    return this.enrich(await this.client.getItem("Group", id));
   }
 
   async searchGroups(query?: string, limit = 20): Promise<Array<Record<string, unknown>>> {
@@ -200,7 +252,7 @@ export class GlpiService {
       searchtype: c.searchtype ?? "contains",
       value: String(c.value),
     })))).filter((c) => c.field !== null) as Array<{ field: number; searchtype: string; value: string }>;
-    return this.client.search("Group", resolved, { range: `0-${limit - 1}` });
+    return this.enrichSearchRows("Group", await this.client.search("Group", resolved, { range: `0-${limit - 1}` }));
   }
 
   async searchEntities(query?: string, limit = 20): Promise<Array<Record<string, unknown>>> {
@@ -211,7 +263,7 @@ export class GlpiService {
       searchtype: c.searchtype ?? "contains",
       value: String(c.value),
     })))).filter((c) => c.field !== null) as Array<{ field: number; searchtype: string; value: string }>;
-    return this.client.search("Entity", resolved, { range: `0-${limit - 1}` });
+    return this.enrichSearchRows("Entity", await this.client.search("Entity", resolved, { range: `0-${limit - 1}` }));
   }
 
   async searchAssets(itemtype: string, query?: string, limit = 20): Promise<Array<Record<string, unknown>>> {
@@ -222,7 +274,7 @@ export class GlpiService {
       searchtype: "contains",
       value: String(c.value),
     })))).filter((c) => c.field !== null) as Array<{ field: number; searchtype: string; value: string }>;
-    return this.client.search(itemtype, resolved, { range: `0-${limit - 1}` });
+    return this.enrichSearchRows(itemtype, await this.client.search(itemtype, resolved, { range: `0-${limit - 1}` }));
   }
 
   async searchCategories(query?: string, limit = 20): Promise<Array<Record<string, unknown>>> {
@@ -233,7 +285,7 @@ export class GlpiService {
       searchtype: c.searchtype ?? "contains",
       value: String(c.value),
     })))).filter((c) => c.field !== null) as Array<{ field: number; searchtype: string; value: string }>;
-    return this.client.search("ITILCategory", resolved, { range: `0-${limit - 1}` });
+    return this.enrichSearchRows("ITILCategory", await this.client.search("ITILCategory", resolved, { range: `0-${limit - 1}` }));
   }
 
   // ===================== ÉCRITURE =====================
@@ -478,7 +530,7 @@ export class GlpiService {
       /* best effort */
     }
 
-    return {
+    return this.enrich({
       found: true,
       query: q,
       matched_field: matchedField,
@@ -497,11 +549,11 @@ export class GlpiService {
       },
       linked,
       consumables,
-    };
+    });
   }
 
   async getComputer(id: number): Promise<Record<string, unknown>> {
-    return this.client.getItem("Computer", id);
+    return this.enrich(await this.client.getItem("Computer", id));
   }
 
   // ===================== HELPEURS DE LIBELLÉS =====================
