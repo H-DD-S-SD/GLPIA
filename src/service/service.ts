@@ -552,6 +552,164 @@ export class GlpiService {
     });
   }
 
+  // ===================== CONSOMMABLES D'UN UTILISATEUR =====================
+
+  /**
+   * Consommables DONNÉS à un utilisateur, par l'attribution NATIVE de GLPI
+   * (« Donné à » = `Consumable.items_id` + `Consumable.itemtype`).
+   *
+   * Aucune dépendance aux commentaires des informations financières et
+   * administratives d'un lot : le seul lien lu est celui que GLPI pose lui-même
+   * au moment de la remise. Deux provenances sont couvertes :
+   *   1) unités remises à l'utilisateur (`itemtype = User`) ;
+   *   2) unités remises aux postes qui lui sont affectés (`itemtype = Computer`),
+   *      via le champ « Utilisateur » de Computer.
+   *
+   * Le filtre de recherche GLPI porte sur `items_id` seul (GLPI 10 n'expose
+   * aucune option `itemtype` pour Consumable) : l'`itemtype` réel de chaque
+   * unité est donc relu sur la fiche (`/Consumable/{id}`) et sert de garde,
+   * sinon un poste portant le même identifiant que l'utilisateur serait
+   * confondu avec lui.
+   */
+  async getUserConsumables(
+    userId: number,
+    opts: { includeDevices?: boolean } = {},
+  ): Promise<Record<string, unknown>> {
+    const uid = Number(userId);
+    if (!Number.isInteger(uid) || uid <= 0) {
+      throw new Error("Identifiant utilisateur GLPI invalide.");
+    }
+
+    const user = await this.getUser(uid);
+    const givenField = await this.fields.resolveFieldId("Consumable", "items_id");
+    if (givenField === null) {
+      throw new Error("Champ « Donné à » (items_id) introuvable sur Consumable.");
+    }
+
+    const units: Array<Record<string, unknown>> = [];
+
+    // 1) Unités données directement à l'utilisateur.
+    const directRows = await this.client.search(
+      "Consumable",
+      [{ field: givenField, searchtype: "equals", value: String(uid) }],
+      { range: "0-199" },
+    );
+    for (const row of directRows) {
+      const unit = await this.describeConsumableUnit(row, "user");
+      if (unit["itemtype"] === undefined || unit["itemtype"] === "User") units.push(unit);
+    }
+
+    // 2) Unités données aux postes de l'utilisateur.
+    const devices: Array<Record<string, unknown>> = [];
+    if (opts.includeDevices !== false) {
+      try {
+        const userField = await this.fields.resolveByLabel("Computer", "Utilisateur");
+        const computers = await this.client.search(
+          "Computer",
+          [{ field: userField, searchtype: "equals", value: String(uid) }],
+          { range: "0-49" },
+        );
+        for (const c of computers) {
+          const cid = Number(c["2"] ?? c["id"]);
+          if (!Number.isInteger(cid) || cid <= 0) continue;
+          let device: Record<string, unknown> = { id: cid, name: c["1"] ?? c["name"] ?? null };
+          try {
+            const full = await this.client.getItem("Computer", cid);
+            device = {
+              id: cid,
+              name: full["name"] ?? device["name"],
+              serial: full["serial"] ?? null,
+              otherserial: full["otherserial"] ?? null,
+            };
+          } catch {
+            /* poste non accessible : on garde l'entrée de recherche */
+          }
+          devices.push(device);
+          const rows = await this.client.search(
+            "Consumable",
+            [{ field: givenField, searchtype: "equals", value: String(cid) }],
+            { range: "0-199" },
+          );
+          for (const row of rows) {
+            const unit = await this.describeConsumableUnit(row, "device", device);
+            // Garde : ne garder que ce qui est réellement donné AU POSTE.
+            if (unit["itemtype"] === undefined || unit["itemtype"] === "Computer") units.push(unit);
+          }
+        }
+      } catch {
+        /* champ « Utilisateur » absent de cette instance : on garde le direct */
+      }
+    }
+
+    // Une même unité ne doit apparaître qu'une fois.
+    const seen = new Set<number>();
+    const consumables = units.filter((u) => {
+      const id = Number(u["id"]);
+      if (!Number.isInteger(id) || seen.has(id)) return false;
+      seen.add(id);
+      return true;
+    });
+
+    return this.enrich({
+      found: consumables.length > 0,
+      user: {
+        id: uid,
+        login: user["name"],
+        realname: user["realname"],
+        firstname: user["firstname"],
+      },
+      devices,
+      total: consumables.length,
+      direct_count: consumables.filter((u) => u["via"] === "user").length,
+      device_count: consumables.filter((u) => u["via"] === "device").length,
+      consumables,
+    });
+  }
+
+  /**
+   * Décrit une unité de consommable à partir d'une ligne de recherche (clé 2 =
+   * id) : itemtype réel, destinataire, dates et modèle (ConsumableItem).
+   * Le commentaire administratif du lot n'est volontairement PAS remonté.
+   */
+  private async describeConsumableUnit(
+    row: Record<string, unknown>,
+    via: "user" | "device",
+    device?: Record<string, unknown>,
+  ): Promise<Record<string, unknown>> {
+    const id = Number(row["2"] ?? row["id"]);
+    const out: Record<string, unknown> = { id, via };
+    if (device) out["device"] = device;
+    if (!Number.isInteger(id) || id <= 0) return out;
+
+    try {
+      const full = await this.client.getItem("Consumable", id);
+      out["itemtype"] = full["itemtype"];
+      out["given_to_id"] = full["items_id"];
+      out["given_at"] = full["date_out"] ?? null; // date de remise
+      out["stock_in_at"] = full["date_in"] ?? null; // entrée en stock
+      const modelId = Number(full["consumableitems_id"]);
+      if (Number.isInteger(modelId) && modelId > 0) {
+        try {
+          const model = await this.client.getItem("ConsumableItem", modelId);
+          out["model"] = {
+            id: modelId,
+            name: model["name"],
+            ref: model["ref"],
+            consumableitemtypes_id: model["consumableitemtypes_id"],
+            manufacturers_id: model["manufacturers_id"],
+          };
+        } catch {
+          out["model"] = { id: modelId };
+        }
+      }
+    } catch {
+      /* unité inaccessible : on garde au moins l'identifiant */
+    }
+    // Repli : la recherche porte déjà le nom du modèle (option « Modèle de consommable »).
+    if (out["model"] === undefined && row["8"] !== undefined) out["model_name"] = row["8"];
+    return out;
+  }
+
   async getComputer(id: number): Promise<Record<string, unknown>> {
     return this.enrich(await this.client.getItem("Computer", id));
   }

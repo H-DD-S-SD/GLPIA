@@ -171,6 +171,23 @@ export function registerTools(server: FastMCP, deps: ToolDeps): void {
   });
 
   server.addTool({
+    name: "glpi_get_user_consumables",
+    description:
+      "Consommables DONNÉS à un utilisateur GLPI, par l'attribution native de GLPI (« Donné à » : unités remises à l'utilisateur lui-même ou aux postes qui lui sont affectés). Ne s'appuie PAS sur les commentaires des informations financières/administratives des lots. Lecture seule.",
+    parameters: z.object({
+      user_id: z.number().int().describe("ID GLPI de l'utilisateur (voir glpi_search_users)"),
+      include_devices: z
+        .boolean()
+        .default(true)
+        .describe("Inclure les consommables remis aux postes de l'utilisateur"),
+    }),
+    annotations: { readOnlyHint: true },
+    execute: guard(async ({ user_id, include_devices }) =>
+      json(await service.getUserConsumables(user_id, { includeDevices: include_devices })),
+    ),
+  });
+
+  server.addTool({
     name: "glpi_search_assets",
     description: "Recherche de matériels GLPI (Computer, Printer, NetworkEquipment, Monitor, Phone...). Lecture seule.",
     parameters: z.object({
