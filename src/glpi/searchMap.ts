@@ -1,10 +1,17 @@
 import type { GlpiClient } from "./client.js";
+import { fieldToItemtype } from "./resolve.js";
 
 interface SearchOption {
   id?: number;
   name?: string;
   field?: string;
   uid?: string;
+  /**
+   * Clé étrangère réelle de l'option. Pour une liste déroulante, GLPI met la
+   * colonne d'AFFICHAGE dans `field` (`name`, `completename`…) et l'identifiant
+   * dans `linkfield` (`users_id`, `itilcategories_id`, `entities_id`…).
+   */
+  linkfield?: string;
 }
 
 /** Normalise : minuscules + sans accents ni espaces/soulignés/tirets. */
@@ -14,13 +21,6 @@ export function norm(s: string): string {
     .normalize("NFD")
     .replace(/[\u0300-\u036f]/g, "")
     .replace(/[_\s-]/g, "");
-}
-
-interface SearchOption {
-  id?: number;
-  name?: string;
-  field?: string;
-  uid?: string;
 }
 
 interface OptionIndex {
@@ -121,14 +121,25 @@ export class SearchFieldMapper {
   }
 
   /**
-   * Nom de champ GLPI porté par un id d'option de recherche, ou null.
+   * Nom de champ GLPI portant l'identifiant d'une option de recherche, ou null.
    * Sert à donner un sens aux colonnes numériques des réponses `search/*`
-   * (`{"4": 123}` → `users_id_recipient`) avant résolution des libellés.
+   * (`{"4": 1534}` → `users_id`, puis libellé du demandeur).
+   *
+   * Pour une liste déroulante, GLPI expose la colonne d'AFFICHAGE dans `field`
+   * (`name`, `completename`) et la clé étrangère dans `linkfield`
+   * (`users_id`, `itilcategories_id`, `entities_id`) : c'est cette dernière qui
+   * porte l'identifiant résoluble, donc on la préfère dès qu'elle correspond à
+   * un itemtype connu. Sans correspondance, on retombe sur le champ d'affichage
+   * (comportement d'origine) — les colonnes non identifiantes restent intactes.
    */
   async fieldNameById(itemtype: string, id: number): Promise<string | null> {
     const idx = await this.loader(itemtype);
     const opt = idx.byId.get(id);
-    return opt?.field ?? opt?.uid ?? opt?.name ?? null;
+    if (!opt) return null;
+    for (const cand of [opt.linkfield, opt.uid, opt.field]) {
+      if (cand && fieldToItemtype(cand)) return cand;
+    }
+    return opt.field ?? opt.uid ?? opt.name ?? null;
   }
 
   invalidate(itemtype?: string): void {

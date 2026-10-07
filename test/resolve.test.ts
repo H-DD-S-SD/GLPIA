@@ -1,12 +1,15 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import type { GlpiClient } from "../src/glpi/client.js";
+import type { ResolvedConfig } from "../src/config.js";
 import {
   NameResolver,
   enrichInPlace,
   fieldToItemtype,
   formatLabel,
 } from "../src/glpi/resolve.js";
+import { SearchFieldMapper } from "../src/glpi/searchMap.js";
+import { GlpiService } from "../src/service/service.js";
 
 /** Client GLPI factice : sert des objets pré-enregistrés, compte les appels. */
 function fakeClient(db: Record<string, Record<string, unknown>>) {
@@ -142,4 +145,57 @@ test("NameResolver : valeurs invalides ignorées sans appel GLPI", async () => {
   assert.equal(await resolver.label("User", -5), null);
   assert.equal(await resolver.label("User", 1.5), null);
   assert.deepEqual(calls, []);
+});
+
+/** Métadonnées réalistes de /listSearchOptions/Ticket (extraits de la prod). */
+const TICKET_OPTIONS = {
+  "1": { id: 1, name: "Titre", field: "name", linkfield: "name", datatype: "itemlink" },
+  "2": { id: 2, name: "ID", field: "id", linkfield: "id", datatype: "number" },
+  "3": { id: 3, name: "Priorité", field: "priority", linkfield: "priority" },
+  "4": { id: 4, name: "Demandeur", field: "name", table: "glpi_users", linkfield: "users_id", datatype: "dropdown" },
+  "5": { id: 5, name: "Technicien", field: "name", table: "glpi_users", linkfield: "users_id", datatype: "dropdown" },
+  "7": { id: 7, name: "Catégorie", field: "completename", linkfield: "itilcategories_id", datatype: "dropdown" },
+  "8": { id: 8, name: "Demandeur", field: "users_id_recipient", linkfield: "users_id", datatype: "dropdown" },
+  "31": { id: 31, name: "Type", field: "type", table: "glpi_ticketsatisfactions", linkfield: "ticketsatisfactions_id", datatype: "specific" },
+  "80": { id: 80, name: "Entité", field: "completename", linkfield: "entities_id", datatype: "dropdown" },
+};
+
+test("fieldNameById : la clé étrangère (linkfield) prime sur la colonne d'affichage", async () => {
+  const client = { listSearchOptions: async () => TICKET_OPTIONS } as unknown as GlpiClient;
+  const mapper = new SearchFieldMapper(client);
+
+  // Listes déroulantes : `field` vaut name/completename, l'identifiant est dans linkfield.
+  assert.equal(await mapper.fieldNameById("Ticket", 4), "users_id");
+  assert.equal(await mapper.fieldNameById("Ticket", 5), "users_id");
+  assert.equal(await mapper.fieldNameById("Ticket", 7), "itilcategories_id");
+  assert.equal(await mapper.fieldNameById("Ticket", 80), "entities_id");
+  // Colonnes non identifiantes : comportement d'origine (champ d'affichage).
+  assert.equal(await mapper.fieldNameById("Ticket", 1), "name");
+  assert.equal(await mapper.fieldNameById("Ticket", 31), "type", "linkfield inconnu → repli sur field");
+  assert.equal(await mapper.fieldNameById("Ticket", 999), null);
+});
+
+test("searchTickets : les colonnes numériques reçoivent le libellé du demandeur", async () => {
+  const client = {
+    listSearchOptions: async (itemtype: string) => (itemtype === "Ticket" ? TICKET_OPTIONS : {}),
+    search: async () => [
+      { "1": "saphir se deconnecte", "2": 32888, "3": 3, "4": "1534", "7": "Application(s) constructeur > Saphir" },
+    ],
+    getItem: async (itemtype: string, id: number) => {
+      if (itemtype === "User" && id === 1534) {
+        return { id, name: "jean.mace", firstname: "Jean", realname: "MACE" };
+      }
+      throw new Error(`404 ${itemtype}/${id}`);
+    },
+  } as unknown as GlpiClient;
+  const service = new GlpiService(client, {} as unknown as ResolvedConfig);
+
+  const rows = await service.searchTickets({ requesterUserId: 1534, limit: 2 });
+  const row = rows[0]!;
+  assert.equal(row["4"], "1534", "l'identifiant brut reste présent");
+  assert.equal(row["4_name"], "jean.mace (Jean MACE)", "le demandeur est nommé");
+  // GLPI renvoie déjà le libellé de la catégorie : rien à résoudre, rien à ajouter.
+  assert.equal(row["7"], "Application(s) constructeur > Saphir");
+  assert.equal(row["7_name"], undefined);
+  assert.equal(row["3_name"], undefined, "une priorité n'est pas un identifiant à résoudre");
 });
