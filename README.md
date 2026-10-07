@@ -160,8 +160,15 @@ Lecture (immédiats, `readOnlyHint`) :
 `glpi_search_tickets`, `glpi_get_ticket`, `glpi_get_ticket_timeline`,
 `glpi_get_ticket_followups`, `glpi_get_ticket_tasks`, `glpi_get_ticket_solutions`,
 `glpi_get_ticket_history`, `glpi_search_users`, `glpi_get_user`,
-`glpi_search_assets`, `glpi_search_groups`, `glpi_search_entities`,
+`glpi_search_assets`, `glpi_get_asset_info`, `glpi_get_user_consumables`,
+`glpi_search_groups`, `glpi_search_entities`,
 `glpi_search_categories`, `glpi_events_pending`
+
+`glpi_get_user_consumables(user_id, include_devices=true)` retourne les consommables
+**donnés** à un utilisateur par l'attribution native de GLPI (« Donné à » =
+`Consumable.items_id` + `itemtype`), y compris ceux remis aux postes qui lui sont
+affectés. Les commentaires des informations financières et administratives des lots
+ne sont ni lus ni remontés.
 
 Écriture (2 temps, confirmation requise) :
 `glpi_create_ticket_plan`, `glpi_update_ticket_plan`, `glpi_add_followup_plan`,
