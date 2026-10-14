@@ -364,13 +364,17 @@ export class GlpiClient {
   }
 
   async addItem(itemtype: string, items: Array<Record<string, unknown>>): Promise<Array<{ id: number }>> {
-    const r = await this.request<Array<{ id: number }>>("POST", `${itemtype}`, { body: items });
+    // GLPI exige que le corps soit enveloppé dans `input` : un tableau nu est
+    // rejeté (HTTP 400 ERROR_BAD_ARRAY « Le paramètre input doit être un tableau
+    // d'objets »). Vérifié sur GLPI 11.0.11 (instance de test du homelab) et
+    // valable pour GLPI 10.
+    const r = await this.request<Array<{ id: number }>>("POST", `${itemtype}`, { body: { input: items } });
     this.invalidateReadCache();
     return r;
   }
 
   async updateItem(itemtype: string, id: number, fields: Record<string, unknown>): Promise<{ id: number }> {
-    const r = await this.request<{ id: number }>("PUT", `${itemtype}/${id}`, { body: fields });
+    const r = await this.request<{ id: number }>("PUT", `${itemtype}/${id}`, { body: { input: fields } });
     this.invalidateReadCache();
     return r;
   }

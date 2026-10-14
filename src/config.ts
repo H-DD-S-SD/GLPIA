@@ -76,6 +76,24 @@ export interface ResolvedConfig {
 export function loadConfig(overrides: Partial<GlpiConfig> = {}): ResolvedConfig {
   const env = EnvSchema.parse({ ...process.env, ...overrides });
 
+  // L'API « High-Level » (GLPI 11 : /api.php/v2 et /api.php/v2.3) n'est PAS
+  // supportée : elle n'expose pas les routes REST legacy sur lesquelles
+  // reposent tous les outils (`search/<Itemtype>`, `<Itemtype>/<id>`) et son
+  // jeton OAuth2 exige une identité utilisateur (grant password /
+  // authorization_code) que le client n'implémente pas (client_credentials
+  // seul). Constaté sur GLPI 11.0.11 : les routes legacy rendent 401 sans
+  // jeton utilisateur puis 403 ERROR_RIGHT_MISSING avec le grant password.
+  // On échoue ici, explicitement, plutôt que de laisser les outils rendre des
+  // résultats vides ou « undefined » sans le dire.
+  if (env.GLPI_API_V2) {
+    throw new Error(
+      "GLPI_API_V2=1 n'est pas supporté par GLPIA : l'API HL (v2/v2.3) n'expose pas les " +
+        "routes REST legacy (/search/<Itemtype>, /<Itemtype>/<id>) utilisées par tous les outils, " +
+        "et son OAuth2 demande une identité utilisateur (grant password/authorization_code) que le " +
+        "client n'implémente pas. Utiliser GLPI_VERSION=10 (/apirest.php) ou GLPI_VERSION=11 (/api.php/v1).",
+    );
+  }
+
   const trimmed = env.GLPI_URL.replace(/\/+$/, "");
   let apiPrefix: string;
   if (env.GLPI_VERSION === "11") {

@@ -118,9 +118,17 @@ try {
   // note: notre header Session-Token est en header, pas body ; mais addFollowup → POST ITILFollowup.
   const fupPost = hits.find((h) => h.method === "POST" && h.path.endsWith("/ITILFollowup"));
   if (!fupPost) throw new Error("AUCUNE écriture GLPI après confirmation !");
-  const sentBody = JSON.parse(fupPost.body || "[]");
+  const sentBody = JSON.parse(fupPost.body || "{}");
   log("suivi envoyé à GLPI : " + JSON.stringify(sentBody));
-  if (!String(sentBody[0].content).includes("vérifications")) throw new Error("contenu du suivi incorrect");
+  // GLPI n'accepte que le corps enveloppé dans `input` (un tableau nu rend
+  // HTTP 400 ERROR_BAD_ARRAY) : le contrat réel est vérifié ici, pas seulement
+  // le contenu.
+  if (!Array.isArray(sentBody.input)) throw new Error("le corps envoyé à GLPI n'est pas enveloppé dans input : " + JSON.stringify(sentBody));
+  if (!String(sentBody.input[0].content).includes("vérifications")) throw new Error("contenu du suivi incorrect");
+  if (sentBody.input[0].is_private !== false) throw new Error("is_private attendu à false");
+  if (Number(sentBody.input[0].items_id) !== 123 || sentBody.input[0].itemtype !== "Ticket") {
+    throw new Error("rattachement du suivi incorrect : " + JSON.stringify(sentBody.input[0]));
+  }
 
   // --- 3) plan + cancel -> aucune mutation ---
   const plan2 = await callTool("glpi_add_followup_plan", { ticket_id: 123, content: "À annuler" });
