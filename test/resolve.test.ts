@@ -199,3 +199,33 @@ test("searchTickets : les colonnes numériques reçoivent le libellé du demande
   assert.equal(row["7_name"], undefined);
   assert.equal(row["3_name"], undefined, "une priorité n'est pas un identifiant à résoudre");
 });
+
+/**
+ * Métadonnées réalistes de /listSearchOptions/User (extraits de la prod) :
+ * plusieurs options partagent le même nom de champ. GLPI liste d'abord les
+ * colonnes de la table de l'item lui-même (« ID » → glpi_users.id), puis
+ * celles des tables jointes (« Nombre de documents » → glpi_documents_items.id,
+ * datatype count). Seul le PREMIER doit gagner.
+ */
+const USER_OPTIONS = {
+  "1": { id: 1, name: "Identifiant", field: "name", uid: "User.name", table: "glpi_users", datatype: "itemlink" },
+  "2": { id: 2, name: "ID", field: "id", uid: "User.id", table: "glpi_users", datatype: "number" },
+  "5": { id: 5, name: "E-mails", field: "email", uid: "User.UserEmail.email", table: "glpi_useremails", datatype: "email" },
+  "30": { id: 30, name: "Annuaire LDAP d'authentification", field: "name", uid: "User.AuthLDAP.name", table: "glpi_authldaps", datatype: "dropdown" },
+  "119": { id: 119, name: "Nombre de documents", field: "id", uid: "User.Document_Item.id", table: "glpi_documents_items", datatype: "count" },
+};
+
+test("resolveFieldId : premier gagnant, les compteurs joints ne volent pas les colonnes de l'item", async () => {
+  const client = { listSearchOptions: async () => USER_OPTIONS } as unknown as GlpiClient;
+  const mapper = new SearchFieldMapper(client);
+
+  // « id » : 2 (glpi_users.id) doit gagner, pas 119 (compteur de documents).
+  assert.equal(await mapper.resolveFieldId("User", "id"), 2);
+  assert.equal(await mapper.resolveFieldId("User", "2"), 2, "un id numérique reste résoluble");
+  assert.equal(await mapper.resolveFieldId("User", "User.id"), 2, "la forme uid complète aussi");
+  // « name » : 1 (Identifiant) doit gagner, pas 30 (Annuaire LDAP).
+  assert.equal(await mapper.resolveFieldId("User", "name"), 1);
+  // La résolution par libellé est insensible aux accents/casse et lève si absent.
+  assert.equal(await mapper.resolveByLabel("User", "Annuaire LDAP d'authentification"), 30);
+  await assert.rejects(() => mapper.resolveByLabel("User", "Champ inexistant"));
+});

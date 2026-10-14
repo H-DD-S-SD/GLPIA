@@ -236,8 +236,88 @@ export class GlpiService {
     return this.enrichSearchRows("User", await this.client.search("User", resolved, { forcedisplay: forced, range: `0-${limit - 1}` }));
   }
 
+  /**
+   * Fiche utilisateur GLPI, complétée par ce que la ressource `User` n'expose
+   * pas elle-même :
+   *  - les emails : en GLPI 10/11 ils vivent dans `glpi_useremails` (table
+   *    liée) et la fiche User ne les porte pas, alors que c'est l'information
+   *    la plus utile en exploitation ;
+   *  - le nom de l'annuaire LDAP d'authentification, lu par l'option de
+   *    recherche car `auths_id` n'est pas résoluble directement (`AuthLDAP/<id>`
+   *    répond 403 au token API — vérifié sur la prod).
+   *
+   * ⚠️ Les attributs de l'annuaire affichés par l'onglet « Informations LDAP »
+   * (mail, title, department, company, memberof, userprincipalname...) ne sont
+   * PAS stockés par GLPI : cet onglet interroge l'annuaire au moment du rendu
+   * et aucun endpoint REST ne les expose. Les lire par ADSI, jamais ici.
+   */
   async getUser(id: number): Promise<Record<string, unknown>> {
-    return this.enrich(await this.client.getItem("User", id));
+    const user = await this.enrich(await this.client.getItem("User", id));
+    await this.attachUserEmails(user, id);
+    await this.attachAuthLdapName(user, id);
+    return user;
+  }
+
+  /** Emails de l'utilisateur (`UserEmail`), absents de la ressource `User`. */
+  private async attachUserEmails(user: Record<string, unknown>, id: number): Promise<void> {
+    try {
+      const rows = await this.client.getSubItems("User", id, "UserEmail");
+      // Selon la version, le sous-endpoint peut rendre la table entière :
+      // ne garder que les lignes rattachées à CET utilisateur.
+      const mine = rows.filter((r) => Number(r["users_id"] ?? id) === id);
+      const emails = [
+        ...new Set(
+          mine.map((r) => (typeof r["email"] === "string" ? r["email"].trim() : "")).filter((e) => e.length > 0),
+        ),
+      ];
+      if (emails.length === 0) return;
+      user["emails"] = emails;
+      const isDefault = mine.find(
+        (r) => Number(r["is_default"]) === 1 && typeof r["email"] === "string" && r["email"].trim().length > 0,
+      );
+      user["email"] = ((isDefault?.["email"] as string | undefined) ?? emails[0] ?? "").trim();
+    } catch {
+      /* table des emails inaccessible : la fiche reste utilisable telle quelle */
+    }
+  }
+
+  /** Nom de l'annuaire LDAP d'authentification, posé à côté de `auths_id`. */
+  private async attachAuthLdapName(user: Record<string, unknown>, id: number): Promise<void> {
+    const authsId = Number(user["auths_id"]);
+    if (!Number.isInteger(authsId) || authsId <= 0) return;
+    try {
+      // L'option de l'annuaire LDAP porte le champ d'affichage `name` (comme
+      // l'identifiant de connexion) : seule la résolution par LIBELLÉ est sûre.
+      const ldapField = await this.fields.resolveByLabel("User", "Annuaire LDAP d'authentification");
+      const idField = await this.fields.resolveFieldId("User", "id");
+      if (idField === null) return;
+      const rows = await this.client.search(
+        "User",
+        [{ field: idField, searchtype: "equals", value: String(id) }],
+        { forcedisplay: [idField, ldapField], range: "0-0" },
+      );
+      const row = rows[0] ?? {};
+      // Garde-fou : si le champ « id » résolu n'était pas le bon, la ligne ne
+      // correspondrait pas à l'utilisateur demandé. On n'invente rien.
+      if (Number(row[String(idField)] ?? id) !== id) return;
+      const direct = row[String(ldapField)];
+      let label = typeof direct === "string" ? direct.trim() : "";
+      if (!label) {
+        // GLPI peut joindre des colonnes supplémentaires : prendre la première
+        // valeur texte non numérique de la ligne.
+        for (const [k, v] of Object.entries(row)) {
+          if (k === String(ldapField)) continue;
+          const s = typeof v === "string" ? v.trim() : "";
+          if (s && !/^\d+$/.test(s)) {
+            label = s;
+            break;
+          }
+        }
+      }
+      if (label) user["auths_id_name"] = label;
+    } catch {
+      /* annuaire non lisible par le token : `auths_id` brut suffit */
+    }
   }
 
   async getGroup(id: number): Promise<Record<string, unknown>> {

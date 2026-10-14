@@ -58,10 +58,21 @@ export class SearchFieldMapper {
         if (!Number.isFinite(id)) continue;
         options.push({ ...opt, id });
         if (!byId.has(id)) byId.set(id, { ...opt, id });
-        if (opt.field) byField.set(norm(opt.field), id);
-        if (opt.uid) byField.set(norm(opt.uid), id);
+        // Premier gagnant, comme pour byLabel ci-dessous. GLPI liste d'abord
+        // les colonnes de l'item lui-même, puis celles des tables jointes :
+        // en « dernier gagnant », `status` se résolvait sur le statut du
+        // PROBLÈME lié (202) au lieu du statut du ticket (12), `name` sur le
+        // nom d'une tâche de projet, `id` sur un compteur de documents... Les
+        // filtres partaient alors sur une colonne vide et la recherche rendait
+        // 0 ligne SANS erreur.
+        const addField = (key: string): void => {
+          const k = norm(key);
+          if (!byField.has(k)) byField.set(k, id);
+        };
+        if (opt.field) addField(opt.field);
+        if (opt.uid) addField(opt.uid);
         // id numérique direct aussi résoluble ("12" -> 12)
-        byField.set(norm(idStr), id);
+        addField(idStr);
         if (opt.name) {
           const k = norm(opt.name);
           if (!byLabel.has(k)) byLabel.set(k, id); // premier gagnant

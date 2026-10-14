@@ -153,7 +153,8 @@ export function registerTools(server: FastMCP, deps: ToolDeps): void {
 
   server.addTool({
     name: "glpi_get_user",
-    description: "Détail d'un utilisateur GLPI. Lecture seule.",
+    description:
+      "Fiche utilisateur GLPI complète : identité, DN LDAP (user_dn), annuaire d'authentification (auths_id + auths_id_name), profil par défaut, titre, localisation, emails (table UserEmail, absents de la fiche brute), état de synchronisation LDAP. Les attributs de l'annuaire AD (mail/title/department/memberof) ne sont PAS stockés par GLPI : les lire par ADSI. Lecture seule.",
     parameters: z.object({ id: z.number().int() }),
     annotations: { readOnlyHint: true },
     execute: guard(async ({ id }) => json(await service.getUser(id))),

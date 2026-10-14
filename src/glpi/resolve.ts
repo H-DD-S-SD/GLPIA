@@ -34,6 +34,12 @@ const ID_FIELD_ITEMTYPE: Array<{ re: RegExp; itemtype: string }> = [
   { re: /^users?_id/, itemtype: "User" },
   { re: /^(author|editor|requester|observer|technician|validator|assign)_id$/, itemtype: "User" },
   { re: /^recipient$/, itemtype: "User" },
+  // Profil par défaut, titre et catégorie d'un utilisateur (fiche User).
+  // Sans ces entrées les identifiants restent nus (`profiles_id: 1`) alors que
+  // GLPI expose un libellé lisible (« Super-Admin », « Technicien »...).
+  { re: /^profiles_id$/, itemtype: "Profile" },
+  { re: /^usertitles_id$/, itemtype: "UserTitle" },
+  { re: /^usercategories_id$/, itemtype: "UserCategory" },
   { re: /^groups?_id/, itemtype: "Group" },
   { re: /^entities_id$/, itemtype: "Entity" },
   { re: /^itilcategories_id$/, itemtype: "ITILCategory" },
