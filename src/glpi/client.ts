@@ -251,6 +251,52 @@ export class GlpiClient {
   // ===== API brutes exposées à la service layer =====
 
   /**
+   * Session GLPI complète de l'utilisateur connecté : identité, profil actif,
+   * entité active, droits, préférences. C'est la source la plus fiable pour
+   * savoir QUI est connecté sur QUELLE instance.
+   */
+  getFullSession(): Promise<Record<string, unknown>> {
+    return this.request<Record<string, unknown>>("GET", "getFullSession");
+  }
+
+  /** Profils disponibles pour l'utilisateur connecté (avec leurs entités). */
+  getMyProfiles(): Promise<Record<string, unknown>> {
+    return this.request<Record<string, unknown>>("GET", "getMyProfiles");
+  }
+
+  /** Entités visibles par l'utilisateur connecté. */
+  getMyEntities(): Promise<Record<string, unknown>> {
+    return this.request<Record<string, unknown>>("GET", "getMyEntities");
+  }
+
+  /** Configuration GLPI brute (getGlpiConfig) : nom de l'app, préférences globales. */
+  getGlpiConfig(): Promise<Record<string, unknown>> {
+    return this.request<Record<string, unknown>>("GET", "getGlpiConfig");
+  }
+
+  /** Liste complète d'un itemtype (`GET /<Itemtype>`), sans filtre. */
+  getAllItems(itemtype: string): Promise<Array<Record<string, unknown>>> {
+    return this.request<Array<Record<string, unknown>>>("GET", itemtype);
+  }
+
+  /**
+   * Nombre total d'éléments d'un itemtype, lu sur `totalcount` d'une recherche
+   * vide (range 0-0 : aucune ligne rapatriée). `null` si l'instance ne répond
+   * pas de totalcount (droits insuffisants, itemtype absent).
+   */
+  async countItems(itemtype: string): Promise<number | null> {
+    try {
+      const r = await this.request<{ totalcount?: number }>("GET", `search/${itemtype}`, {
+        params: new URLSearchParams({ range: "0-0" }),
+      });
+      const n = Number(r?.totalcount);
+      return Number.isFinite(n) ? n : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
    * Évite de rejouer une lecture identique (mêmes endpoint/paramètres) dans la
    * fenêtre de TTL. La valeur est CLONÉE à l'écriture et à la lecture : les
    * appelants enrichissent les objets en place, sans quoi le cache serait

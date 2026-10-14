@@ -224,6 +224,19 @@ export function registerTools(server: FastMCP, deps: ToolDeps): void {
     execute: guard(async ({ query, limit }) => json(await service.searchCategories(query, limit))),
   });
 
+  server.addTool({
+    name: "glpi_get_instance_info",
+    description:
+      "Identifie l'instance GLPI sur laquelle GLPIA est connecté — à appeler en début de session ou avant toute écriture. " +
+      "Renvoie l'URL, le préfixe et la version d'API, le mode d'authentification, la version du serveur GLPI, " +
+      "ainsi que l'identité de la session (login, profil actif, entité active, profils et entités disponibles) " +
+      "et une empreinte de volume (nombre de tickets, utilisateurs, postes, entités). Permet de vérifier " +
+      "qu'on ne travaille pas sur la production par erreur. Lecture seule.",
+    parameters: z.object({}),
+    annotations: { readOnlyHint: true },
+    execute: guard(async () => json(await service.getInstanceInfo())),
+  });
+
   // ============ ÉVÉNEMENTS ============
 
   server.addTool({

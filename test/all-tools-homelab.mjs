@@ -121,15 +121,22 @@ async function runMode(key) {
     }
     child.stdin.write(JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }) + "\n");
 
-    // ---- les 25 outils doivent être présents ----
+    // ---- les 26 outils doivent être présents ----
     const tl = await send("tools/list", {});
     const names = (tl.tools ?? []).map((t) => t.name).sort();
     await step(`inventaire : ${names.length} outils exposés`, async () => {
-      if (names.length !== 25) throw new Error(`attendu 25, trouvé ${names.length}`);
+      if (names.length !== 26) throw new Error(`attendu 26, trouvé ${names.length}`);
       return names.join(", ");
     });
 
     // ================= LECTURE (aucune écriture) =================
+    await step("LECTURE glpi_get_instance_info (où suis-je ?)", async () => {
+      const info = await call("glpi_get_instance_info", {});
+      if (!info || !info.instance || !info.fingerprint) throw new Error("structure incomplète");
+      if (typeof info.fingerprint.tickets !== "number") throw new Error("empreinte tickets absente");
+      if (info.instance.url !== ACCESS.base) throw new Error(`mauvaise instance : ${info.instance.url}`);
+      return `url=${info.instance.url} glpi=${info.instance.glpi_version} api=${info.instance.api_prefix} login=${info.session?.login} tickets=${info.fingerprint.tickets}`;
+    });
     await step("LECTURE glpi_search_tickets", async () => {
       const rows = await call("glpi_search_tickets", { limit: 3 });
       const arr = Array.isArray(rows) ? rows : rows.data;

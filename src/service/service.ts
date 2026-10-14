@@ -802,6 +802,123 @@ export class GlpiService {
     return this.enrich(await this.client.getItem("Computer", id));
   }
 
+  // ===================== IDENTIFICATION DE L'INSTANCE =====================
+
+  /**
+   * Décrit l'instance GLPI à laquelle GLPIA est réellement connecté : cible
+   * réseau, version du serveur, mode d'API et d'authentification, puis
+   * l'identité de la session (login, profil actif, entité active) et une
+   * empreinte de volume (nombre de tickets/utilisateurs/postes/entités).
+   *
+   * Sert de « où suis-je ? » avant toute écriture : on vérifie ainsi qu'on ne
+   * pointe pas la production par erreur — le piège du `.env` de prod documenté
+   * dans la skill rend ce contrôle indispensable.
+   *
+   * Toutes les parties optionnelles sont en best effort : un appel refusé
+   * (droits insuffisants) laisse simplement le champ absent, l'outil ne doit
+   * jamais échouer parce qu'une sous-information n'est pas lisible.
+   */
+  async getInstanceInfo(): Promise<Record<string, unknown>> {
+    const g = this.cfg.glpi;
+
+    // --- Session : identité, profil actif, entité active ---
+    let session: Record<string, unknown> = {};
+    try {
+      const raw = await this.client.getFullSession();
+      session = (raw["session"] as Record<string, unknown> | undefined) ?? raw;
+    } catch {
+      /* session illisible : on rend au moins la config résolue */
+    }
+
+    // --- Profils et entités de l'utilisateur connecté ---
+    let profiles: unknown[] = [];
+    try {
+      const raw = await this.client.getMyProfiles();
+      profiles = (raw["myprofiles"] as unknown[] | undefined) ?? [];
+    } catch {
+      /* best effort */
+    }
+    let entities: unknown[] = [];
+    try {
+      const raw = await this.client.getMyEntities();
+      entities = (raw["myentities"] as unknown[] | undefined) ?? [];
+    } catch {
+      /* best effort */
+    }
+
+    // --- Version du serveur GLPI + nom d'application ---
+    // Deux sources, dans l'ordre : getGlpiConfig (lisible même sans droits sur
+    // l'itemtype Config) puis l'itemtype Config en repli. Sur la production, la
+    // lecture de Config est refusée (403 ERROR_RIGHT_MISSING) pour un Admin.
+    let glpiVersion: string | null = null;
+    let appName: string | null = null;
+    try {
+      const cfg = await this.client.getGlpiConfig();
+      const glpi = (cfg["cfg_glpi"] as Record<string, unknown> | undefined) ?? {};
+      appName = typeof glpi["app_name"] === "string" ? glpi["app_name"] : null;
+      const v = glpi["version"];
+      if (v !== undefined && v !== null) glpiVersion = String(v);
+    } catch {
+      /* best effort */
+    }
+    if (glpiVersion === null) {
+      try {
+        const rows = await this.client.getAllItems("Config");
+        const v = rows.find((r) => r["name"] === "version");
+        glpiVersion = v ? String(v["value"]) : null;
+      } catch {
+        /* Config non lisible : la version reste inconnue */
+      }
+    }
+
+    // --- Empreinte de volume : distingue immédiatement prod et test ---
+    const [tickets, users, computers, entityCount] = await Promise.all([
+      this.client.countItems("Ticket"),
+      this.client.countItems("User"),
+      this.client.countItems("Computer"),
+      this.client.countItems("Entity"),
+    ]);
+
+    const activeProfile = (session["glpiactiveprofile"] as Record<string, unknown> | undefined) ?? {};
+
+    return {
+      instance: {
+        url: g.url,
+        api_prefix: g.apiPrefix,
+        api_version: g.version,
+        api_v2: g.apiV2,
+        auth_mode: g.authMode,
+        verify_tls: g.verifyTls,
+        read_only: this.cfg.writes.readOnly,
+        glpi_version: glpiVersion,
+        app_name: appName,
+      },
+      session: {
+        user_id: session["glpiID"] ?? null,
+        login: session["glpiname"] ?? null,
+        realname: session["glpirealname"] ?? null,
+        firstname: session["glpifirstname"] ?? null,
+        auth_type: session["glpiauthtype"] ?? null, // 1=base locale, 3=LDAP
+        default_entity: session["glpidefault_entity"] ?? null,
+        active_profile: {
+          id: activeProfile["id"] ?? null,
+          name: activeProfile["name"] ?? null,
+          interface: activeProfile["interface"] ?? null,
+        },
+        active_entities: session["glpiactiveentities"] ?? [],
+        server_time: session["glpi_currenttime"] ?? null,
+        profiles,
+        entities,
+      },
+      fingerprint: {
+        tickets,
+        users,
+        computers,
+        entities: entityCount,
+      },
+    };
+  }
+
   // ===================== HELPEURS DE LIBELLÉS =====================
 
   statusLabel(v: unknown): string {

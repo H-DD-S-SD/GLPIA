@@ -4,3 +4,9 @@ dist/
 .env
 data/
 .git-certs/
+
+# Environnements locaux (contiennent des jetons) — ne pas committer
+.env.prod
+.env.test
+.env.local
+.env.*.local
