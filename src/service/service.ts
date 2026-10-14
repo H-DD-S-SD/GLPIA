@@ -201,7 +201,15 @@ export class GlpiService {
     ]);
     const items: TimelineItem[] = [];
     for (const f of fups)
-      items.push({ ...(f as unknown as TimelineItem), kind: "followup", heading: "Suivi" });
+      items.push({
+        ...(f as unknown as TimelineItem),
+        kind: "followup",
+        // Un suivi privé est la « note privée » de GLPI : le distinguer
+        // explicitement, sinon un agent le prend pour un échange public et
+        // peut recopier au client des informations internes (identifiants,
+        // mots de passe — usage courant sur cette instance).
+        heading: Number((f as Record<string, unknown>)["is_private"]) === 1 ? "Note privée" : "Suivi",
+      });
     for (const t of tasks)
       items.push({ ...(t as unknown as TimelineItem), kind: "task", heading: "Tâche" });
     for (const s of sols)

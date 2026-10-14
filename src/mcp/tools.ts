@@ -285,7 +285,7 @@ export function registerTools(server: FastMCP, deps: ToolDeps): void {
   server.addTool({
     name: "glpi_add_followup_plan",
     description:
-      "Prépare l'ajout d'un suivi (mention) à un ticket. NE MODIFIE RIEN : renvoie un action_id à confirmer via glpi_confirm_action après validation utilisateur.",
+      "Prépare l'ajout d'un suivi à un ticket — ou d'une NOTE PRIVÉE avec is_private=true (suivi privé GLPI : invisible du demandeur dans la timeline, usage courant pour les identifiants internes). NE MODIFIE RIEN : renvoie un action_id à confirmer via glpi_confirm_action après validation utilisateur.",
     parameters: z.object({
       ticket_id: z.number().int(),
       content: z.string().min(1),

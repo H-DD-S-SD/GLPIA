@@ -130,8 +130,12 @@ export function describeAssignment(
 export function describeFollowup(current: TicketRef, content: string, isPrivate: boolean): ChangeLine[] {
   return [
     { field: "Ticket", from: "", to: `#${current.id} — ${current.name ?? ""}` },
-    { field: "Type", from: "", to: "Ajout d'un suivi" },
-    { field: "Confidentialité", from: "", to: isPrivate ? "privé" : "public" },
+    { field: "Type", from: "", to: isPrivate ? "Ajout d'une note privée" : "Ajout d'un suivi" },
+    {
+      field: "Visibilité",
+      from: "",
+      to: isPrivate ? "privée — invisible du demandeur dans la timeline" : "publique — visible du demandeur",
+    },
     { field: "Message", from: "", to: `"${content}"` },
   ];
 }
