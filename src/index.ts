@@ -13,9 +13,10 @@ import { registerTools } from "./mcp/tools.js";
 import { registerResources } from "./mcp/resources.js";
 import { createHttpAuthenticator, ScopeManager, type McpAuthSession } from "./mcp/scopes.js";
 import { GlpiNotConfiguredError } from "./glpi/errors.js";
+import { maybeRunUpdate } from "@pablo/forgejo-updater";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
-export const VERSION = "0.1.0";
+export const VERSION = "0.1.1";
 
 function log(cfg: ResolvedConfig, level: string, msg: string, ...args: unknown[]): void {
   const order = { debug: 10, info: 20, warn: 30, error: 40 } as const;
@@ -45,6 +46,12 @@ function parseCliOverrides(argv: string[]): Partial<GlpiConfig> {
 }
 
 export async function main(argv = process.argv): Promise<void> {
+  const updateRc = await maybeRunUpdate(argv, { repo: "pablo/GLPIA", currentVersion: VERSION });
+  if (updateRc !== null) {
+    process.exitCode = updateRc;
+    return;
+  }
+
   const cfg = loadConfig(parseCliOverrides(argv));
   const dataDir = cfg.dataDir || join(__dirname, "..", "data");
   const evtDb = cfg.env.GLPI_EVENT_POLL_INTERVAL > 0

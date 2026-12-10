@@ -1,6 +1,6 @@
 {
   "name": "glpia",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "GLPIA - Serveur MCP complet pour GLPI (lecture/écriture sécurisée, événements, déduplication)",
   "type": "module",
   "main": "dist/index.js",
@@ -31,6 +31,7 @@
   ],
   "license": "MIT",
   "dependencies": {
+    "@pablo/forgejo-updater": "git+https://forgejo.home.lab/pablo/forgejo-updater.git",
     "dotenv": "^16.4.5",
     "fastmcp": "^4.22.0",
     "undici": "^8.14.1",
