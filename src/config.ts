@@ -27,7 +27,16 @@ const EnvSchema = z.object({
   GLPI_API_V2: Bool(false),
   GLPI_VERIFY_TLS: Bool(false),
   MCP_TRANSPORT: z.enum(["stdio", "httpStream"]).default("stdio"),
-  MCP_HTTP_PORT: z.coerce.number().int().default(8443),
+  MCP_HTTP_HOST: z.string().min(1).default("0.0.0.0"),
+  MCP_HTTP_PORT: z.coerce.number().int().min(1).max(65535).default(8443),
+  MCP_HTTP_ENDPOINT: z
+    .string()
+    .min(1)
+    .default("/mcp")
+    .transform((v) => (v.startsWith("/") ? v : `/${v}`)),
+  MCP_HTTP_STATELESS: Bool(false),
+  MCP_AUTH_TOKEN: z.string().default(""),
+  GLPI_DATA_DIR: z.string().default(""),
   LOG_LEVEL: z.enum(["debug", "info", "warn", "error"]).default("info"),
   GLPI_EVENT_POLL_INTERVAL: z.coerce.number().int().min(0).default(15),
   GLPI_EVENT_LOOKBACK: z.coerce.number().int().min(0).default(30),
@@ -40,6 +49,7 @@ export type GlpiConfig = z.infer<typeof EnvSchema>;
 
 export interface ResolvedConfig {
   env: GlpiConfig;
+  dataDir: string;
   glpi: {
     url: string;
     version: GlpiApiVersion;
@@ -53,7 +63,11 @@ export interface ResolvedConfig {
   };
   mcp: {
     transport: "stdio" | "httpStream";
+    host: string;
     port: number;
+    endpoint: `/${string}`;
+    stateless: boolean;
+    authToken: string;
   };
   logger: { level: string };
   events: {
@@ -76,15 +90,6 @@ export interface ResolvedConfig {
 export function loadConfig(overrides: Partial<GlpiConfig> = {}): ResolvedConfig {
   const env = EnvSchema.parse({ ...process.env, ...overrides });
 
-  // L'API « High-Level » (GLPI 11 : /api.php/v2 et /api.php/v2.3) n'est PAS
-  // supportée : elle n'expose pas les routes REST legacy sur lesquelles
-  // reposent tous les outils (`search/<Itemtype>`, `<Itemtype>/<id>`) et son
-  // jeton OAuth2 exige une identité utilisateur (grant password /
-  // authorization_code) que le client n'implémente pas (client_credentials
-  // seul). Constaté sur GLPI 11.0.11 : les routes legacy rendent 401 sans
-  // jeton utilisateur puis 403 ERROR_RIGHT_MISSING avec le grant password.
-  // On échoue ici, explicitement, plutôt que de laisser les outils rendre des
-  // résultats vides ou « undefined » sans le dire.
   if (env.GLPI_API_V2) {
     throw new Error(
       "GLPI_API_V2=1 n'est pas supporté par GLPIA : l'API HL (v2/v2.3) n'expose pas les " +
@@ -107,6 +112,7 @@ export function loadConfig(overrides: Partial<GlpiConfig> = {}): ResolvedConfig 
 
   return {
     env,
+    dataDir: env.GLPI_DATA_DIR,
     glpi: {
       url: trimmed,
       version: env.GLPI_VERSION as GlpiApiVersion,
@@ -118,7 +124,11 @@ export function loadConfig(overrides: Partial<GlpiConfig> = {}): ResolvedConfig 
     },
     mcp: {
       transport: env.MCP_TRANSPORT,
+      host: env.MCP_HTTP_HOST,
       port: env.MCP_HTTP_PORT,
+      endpoint: env.MCP_HTTP_ENDPOINT as `/${string}`,
+      stateless: env.MCP_HTTP_STATELESS,
+      authToken: env.MCP_AUTH_TOKEN,
     },
     logger: { level: env.LOG_LEVEL },
     events: {

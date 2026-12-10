@@ -1,0 +1,19 @@
+services:
+  glpia:
+    build: .
+    container_name: glpia-mcp
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      MCP_TRANSPORT: httpStream
+      MCP_HTTP_HOST: 0.0.0.0
+      MCP_HTTP_PORT: "8443"
+      GLPI_DATA_DIR: /app/data
+    ports:
+      - "${MCP_HTTP_PORT:-8443}:8443"
+    volumes:
+      - glpia_data:/app/data
+
+volumes:
+  glpia_data:

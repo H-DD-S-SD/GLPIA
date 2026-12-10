@@ -1,3 +1,4 @@
+import { Agent, fetch as undiciFetch, type RequestInit as UndiciRequestInit } from "undici";
 import type { ResolvedConfig } from "../config.js";
 import { GlpiError, GlpiNotConfiguredError, httpErrorFrom } from "./errors.js";
 
@@ -34,6 +35,7 @@ export class GlpiClient {
   private profileElevated = false;
   /** Cache des lectures (getItem/getSubItems/listSearchOptions), par requête. */
   private readCache = new Map<string, { at: number; value: unknown }>();
+  private readonly insecureDispatcher?: Agent;
 
   constructor(cfg: ResolvedConfig) {
     this.url = cfg.glpi.url;
@@ -48,6 +50,9 @@ export class GlpiClient {
     this.oauthClientId = cfg.env.GLPI_OAUTH_CLIENT_ID;
     this.oauthClientSecret = cfg.env.GLPI_OAUTH_CLIENT_SECRET;
     this.oauthTokenUrl = cfg.env.GLPI_OAUTH_TOKEN_URL;
+    if (!this.verifyTls && this.url.startsWith("https://")) {
+      this.insecureDispatcher = new Agent({ connect: { rejectUnauthorized: false } });
+    }
   }
 
   get configured(): boolean {
@@ -166,14 +171,15 @@ export class GlpiClient {
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), this.timeoutMs);
     try {
-      return await fetch(url, {
-        method,
-        ...init,
-        signal: ctrl.signal,
-        // Note : verifyTls=false ne peut pas être appliqué avec fetch natif Node.
-        // Pour un GLPI à certificat autosigné, prévoir un agent https (undici) —
-        // le défaut fetch() exige un certificat valide. Documenté ci-dessous.
-      });
+      if (this.insecureDispatcher && url.startsWith("https://")) {
+        return (await undiciFetch(url, {
+          ...(init as UndiciRequestInit),
+          method,
+          signal: ctrl.signal,
+          dispatcher: this.insecureDispatcher,
+        })) as unknown as Response;
+      }
+      return await fetch(url, { method, ...init, signal: ctrl.signal });
     } catch (e) {
       if (e instanceof Error && e.name === "AbortError") {
         throw new GlpiError("GLPI_TIMEOUT", `Délai dépassé (${this.timeoutMs}ms) pour ${method} ${path}`);

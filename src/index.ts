@@ -1,7 +1,11 @@
+#!/usr/bin/env node
 import { FastMCP } from "fastmcp";
+import { createHash, timingSafeEqual } from "node:crypto";
+import { realpathSync } from "node:fs";
+import type http from "node:http";
 import { join, dirname } from "node:path";
-import { fileURLToPath } from "node:url";
-import { loadConfig, type ResolvedConfig } from "./config.js";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { loadConfig, type GlpiConfig, type ResolvedConfig } from "./config.js";
 import { GlpiClient } from "./glpi/client.js";
 import { GlpiService } from "./service/service.js";
 import { ApprovalStore } from "./mcp/approval.js";
@@ -22,10 +26,49 @@ function log(cfg: ResolvedConfig, level: string, msg: string, ...args: unknown[]
   }
 }
 
+function parseCliOverrides(argv: string[]): Partial<GlpiConfig> {
+  const out: Partial<GlpiConfig> = {};
+  for (let i = 2; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === "--http" || arg === "--http-stream") {
+      out.MCP_TRANSPORT = "httpStream";
+    } else if (arg === "--stdio") {
+      out.MCP_TRANSPORT = "stdio";
+    } else if (arg === "--stateless") {
+      out.MCP_HTTP_STATELESS = "true" as unknown as boolean;
+    } else if (arg === "--port" && argv[i + 1]) {
+      out.MCP_HTTP_PORT = Number(argv[++i]);
+    } else if (arg === "--host" && argv[i + 1]) {
+      out.MCP_HTTP_HOST = argv[++i];
+    }
+  }
+  return out;
+}
+
+function safeTokenEquals(a: string, b: string): boolean {
+  const ha = createHash("sha256").update(a, "utf8").digest();
+  const hb = createHash("sha256").update(b, "utf8").digest();
+  return timingSafeEqual(ha, hb);
+}
+
+function extractRequestToken(req: http.IncomingMessage): string {
+  const auth = req.headers.authorization;
+  if (typeof auth === "string") {
+    const m = /^Bearer\s+(.+)$/i.exec(auth.trim());
+    if (m?.[1]) return m[1].trim();
+  }
+  const apiKey = req.headers["x-api-key"];
+  if (typeof apiKey === "string" && apiKey.trim()) {
+    return apiKey.trim();
+  }
+  return "";
+}
+
 export async function main(argv = process.argv): Promise<void> {
-  const cfg = loadConfig();
+  const cfg = loadConfig(parseCliOverrides(argv));
+  const dataDir = cfg.dataDir || join(__dirname, "..", "data");
   const evtDb = cfg.env.GLPI_EVENT_POLL_INTERVAL > 0
-    ? join(__dirname, "..", "data", "events.db")
+    ? join(dataDir, "events.db")
     : ":memory:";
   const store = new EventStore(evtDb);
   const approval = new ApprovalStore(cfg.writes.pendingTtlSec);
@@ -39,9 +82,22 @@ export async function main(argv = process.argv): Promise<void> {
     log(cfg, "warn", "GLPI non configuré (variables manquantes). Consultez .env.example.");
   }
 
+  const authenticate =
+    cfg.mcp.transport === "httpStream" && cfg.mcp.authToken
+      ? async (req: http.IncomingMessage) => {
+          if (!req) return undefined;
+          const token = extractRequestToken(req);
+          if (!token || !safeTokenEquals(token, cfg.mcp.authToken)) {
+            return undefined;
+          }
+          return { authenticated: true };
+        }
+      : undefined;
+
   const server = new FastMCP({
     name: "glpia",
     version: VERSION,
+    ...(authenticate ? { authenticate } : {}),
     instructions:
       "Serveur MCP GLPI. Les outils de LECTURE (glpi_get_*, glpi_search_*) sont immédiats. " +
       "Les modifications d'écriture passent par un flux en 2 temps : préparer avec un outil " +
@@ -74,7 +130,7 @@ export async function main(argv = process.argv): Promise<void> {
     log(cfg, "info", "Collecteur d'événements désactivé (GLPI_EVENT_POLL_INTERVAL=0)");
   }
 
-  const shutdown = () => {
+  const cleanup = () => {
     collector?.stop();
     void client
       .killSession()
@@ -82,18 +138,35 @@ export async function main(argv = process.argv): Promise<void> {
       .finally(() => store.close());
   };
   process.on("SIGINT", () => {
-    shutdown();
+    cleanup();
     process.exit(0);
   });
   process.on("SIGTERM", () => {
-    shutdown();
+    cleanup();
     process.exit(0);
   });
 
   try {
     if (cfg.mcp.transport === "httpStream") {
-      await server.start({ transportType: "httpStream", httpStream: { port: cfg.mcp.port, host: "0.0.0.0" } });
-      log(cfg, "info", `GLPIA démarré en HTTP Stream sur le port ${cfg.mcp.port}`);
+      await server.start({
+        transportType: "httpStream",
+        httpStream: {
+          port: cfg.mcp.port,
+          host: cfg.mcp.host,
+          endpoint: cfg.mcp.endpoint,
+          stateless: cfg.mcp.stateless,
+        },
+      });
+      const displayHost = cfg.mcp.host === "0.0.0.0" ? "localhost" : cfg.mcp.host;
+      log(
+        cfg,
+        "info",
+        `GLPIA démarré en HTTP Stream (${cfg.mcp.host}:${cfg.mcp.port}) — ` +
+          `MCP: http://${displayHost}:${cfg.mcp.port}${cfg.mcp.endpoint} | ` +
+          `SSE: http://${displayHost}:${cfg.mcp.port}/sse | ` +
+          `Health: http://${displayHost}:${cfg.mcp.port}/health | ` +
+          `Auth: ${cfg.mcp.authToken ? "Bearer / X-API-Key" : "désactivée (usage local)"}`,
+      );
     } else {
       await server.start({ transportType: "stdio" });
       log(cfg, "info", "GLPIA démarré en stdio");
@@ -103,13 +176,21 @@ export async function main(argv = process.argv): Promise<void> {
       throw e;
     }
     log(cfg, "error", "Échec au démarrage du serveur", e instanceof Error ? e.message : e);
-    shutdown();
+    cleanup();
     process.exit(1);
   }
 }
 
-// Point d'entrée lorsqu'exécuté directement.
-if (process.argv[1] && import.meta.url === new URL(`file://${process.argv[1].replace(/\\/g, "/")}`).href) {
+function isDirectExecution(): boolean {
+  if (!process.argv[1]) return false;
+  try {
+    return import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href;
+  } catch {
+    return false;
+  }
+}
+
+if (isDirectExecution()) {
   main().catch((e) => {
     if (e instanceof GlpiNotConfiguredError) {
       // eslint-disable-next-line no-console

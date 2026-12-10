@@ -5,6 +5,63 @@ d'interagir avec GLPI : **lecture** riche, **écriture sécurisée par
 confirmation utilisateur** en deux temps, et **événements GLPI** injectés dans
 le contexte de l'agent avec **déduplication garantie**.
 
+## Déploiement sur PC local & configuration dans l'UI LibreChat
+
+L'UI de LibreChat (**MCP Settings → +**) n'accepte que des serveurs distants/URL
+(**Streamable HTTP** ou **SSE**) — les serveurs `stdio` ne sont ajoutables que
+via `librechat.yaml`. GLPIA expose directement ces deux endpoints HTTP :
+- Streamable HTTP : `http://<hôte>:8443/mcp`
+- SSE : `http://<hôte>:8443/sse`
+- Santé : `http://<hôte>:8443/health`
+
+### 1. Lancer GLPIA sur votre PC local
+
+#### Option A — Avec Docker Compose (recommandé si LibreChat tourne en Docker)
+
+```bash
+git clone https://forgejo.home.lab/pablo/GLPIA.git
+cd GLPIA
+cp .env.example .env
+# Éditer .env : GLPI_URL, GLPI_VERSION, GLPI_APP_TOKEN, GLPI_USER_TOKEN (et MCP_AUTH_TOKEN optionnel)
+docker compose up -d --build
+```
+
+#### Option B — En Node.js natif (Node.js ≥ 22.5 requis pour `node:sqlite`)
+
+```bash
+git clone https://forgejo.home.lab/pablo/GLPIA.git
+cd GLPIA
+cp .env.example .env
+# Éditer .env (MCP_TRANSPORT=httpStream déjà actif dans .env.example)
+npm install
+npm run build
+npm run start:http
+```
+
+### 2. Ajouter GLPIA depuis l'interface UI de LibreChat
+
+Dans LibreChat : **MCP Settings** (panneau latéral) → **+** (**Add MCP**) :
+
+| Champ LibreChat UI | Valeur |
+|---|---|
+| **Name** | `GLPIA` |
+| **Description** | `Serveur MCP GLPI (tickets, suivis, actifs, confirmation 2 temps)` |
+| **MCP Server URL** | `http://localhost:8443/mcp` (LibreChat natif) **ou** `http://host.docker.internal:8443/mcp` (LibreChat dans Docker sur Windows/macOS) |
+| **Transport** | `Streamable HTTPS` *(ou `SSE` avec `/sse`)* |
+| **Authentication** | `None (Auto-detect)` si `MCP_AUTH_TOKEN` est vide, **ou** `API Key` → format `Bearer` avec la valeur de `MCP_AUTH_TOKEN` |
+| **I trust this application** | Coché → **Create** |
+
+> **Protection SSRF de LibreChat :** si LibreChat bloque les adresses locales/privées
+> (`localhost`, `127.0.0.1`, `host.docker.internal`), vérifiez dans votre `librechat.yaml`
+> que `mcpSettings.allowedAddresses` autorise la cible exacte `host:port`, par exemple :
+> ```yaml
+> mcpSettings:
+>   allowedAddresses:
+>     - "host.docker.internal:8443"
+>     - "localhost:8443"
+>     - "127.0.0.1:8443"
+> ```
+
 ## Architecture
 
 ```
@@ -138,10 +195,7 @@ GLPI_CACHE_TTL=30          # TTL du cache de lecture (s), 0 = désactivé
 GLPI_READONLY=false
 ```
 
-> Note TLS : le client utilise `fetch` natif Node, qui exige un certificat
-> valide. Pour un GLPI intranet à certificat autosigné, passez par un agent
-> HTTPS personnalisé (undici) dans `GlpiClient`, ou distribuez la CA interne à
-> Node.
+> Note TLS : `GLPI_VERIFY_TLS=false` utilise un `Agent` `undici` dédié sur `GlpiClient` pour accepter les certificats autosignés / CA internes sans désactiver TLS globalement.
 
 ## Développement
 
