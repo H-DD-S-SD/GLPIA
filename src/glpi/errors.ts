@@ -23,7 +23,7 @@ export class GlpiAuthError extends GlpiError {
 export class GlpiNotConfiguredError extends GlpiError {
   constructor(message: string) {
     super("GLPI_NOT_CONFIGURED", message);
-    this.name = "GlpiNotConfiguredError";
+    this.name = "GLpiNotConfiguredError";
   }
 }
 
@@ -41,17 +41,42 @@ export class GlpiValidationError extends GlpiError {
   }
 }
 
+function formatErrorDetail(body: unknown): string {
+  if (Array.isArray(body) && body.length > 0) {
+    return body
+      .map((item) => (typeof item === "string" ? item.trim() : JSON.stringify(item)))
+      .filter(Boolean)
+      .join(" — ")
+      .slice(0, 300);
+  }
+  if (body && typeof body === "object") {
+    const rec = body as Record<string, unknown>;
+    if (typeof rec["message"] === "string" && rec["message"].trim()) {
+      return rec["message"].trim().slice(0, 300);
+    }
+    if (typeof rec["error"] === "string" && rec["error"].trim()) {
+      return rec["error"].trim().slice(0, 300);
+    }
+  }
+  if (typeof body === "string" && body.trim()) {
+    return body.trim().slice(0, 300);
+  }
+  return "";
+}
+
 /** Convertit un code de statut HTTP + corps en GlpiError lisible. */
 export function httpErrorFrom(status: number, body: unknown): GlpiError {
+  const detailText = formatErrorDetail(body);
+  const suffix = detailText ? ` : ${detailText}` : "";
   if (status === 401 || status === 403) {
-    return new GlpiAuthError(`GLPI a refusé l'authentification (HTTP ${status})`, status, body);
+    return new GlpiAuthError(`GLPI a refusé l'authentification (HTTP ${status})${suffix}`, status, body);
   }
   if (status === 404) {
-    return new NotFoundError("Ressource introuvable dans GLPI", body);
+    return new NotFoundError(`Ressource introuvable dans GLPI${suffix}`, body);
   }
   if (status === 400) {
-    return new GlpiValidationError("Requête rejetée par GLPI (HTTP 400)", body);
+    return new GlpiValidationError(`Requête rejetée par GLPI (HTTP 400)${suffix}`, body);
   }
-  const msg = `Erreur GLPI HTTP ${status}`;
+  const msg = `Erreur GLPI HTTP ${status}${suffix}`;
   return new GlpiError("GLPI_HTTP_ERROR", msg, status, body);
 }

@@ -1,10 +1,12 @@
 import type { FastMCP } from "fastmcp";
 import type { GlpiService } from "../service/service.js";
 import type { EventStore } from "../events/store.js";
+import type { McpAuthSession, SessionScope } from "./scopes.js";
 
 export interface ResourceDeps {
   service: GlpiService;
   store: EventStore;
+  resolveScope?: (session?: McpAuthSession) => Pick<SessionScope, "service">;
 }
 
 /**
@@ -18,8 +20,10 @@ export interface ResourceDeps {
  * Le serveur notifie le client (`notifications/resources/updated`) quand de
  * nouveaux événements arrivent, pour l'injecter dans le contexte de l'agent.
  */
-export function registerResources(server: FastMCP, deps: ResourceDeps): void {
-  const { service, store } = deps;
+export function registerResources(server: FastMCP<McpAuthSession>, deps: ResourceDeps): void {
+  const { service: defaultService, store, resolveScope } = deps;
+  const getService = (auth?: McpAuthSession): GlpiService =>
+    resolveScope ? resolveScope(auth).service : defaultService;
 
   server.addResourceTemplate({
     uriTemplate: "glpi://tickets/{id}",
@@ -27,8 +31,8 @@ export function registerResources(server: FastMCP, deps: ResourceDeps): void {
     description: "Fiche complète d'un ticket GLPI",
     mimeType: "application/json",
     arguments: [{ name: "id", required: true }],
-    load: async (args) => {
-      const t = await service.getTicket(Number(args.id));
+    load: async (args, auth) => {
+      const t = await getService(auth).getTicket(Number(args.id));
       return { text: JSON.stringify(t, null, 2), mimeType: "application/json" };
     },
   });
@@ -39,8 +43,8 @@ export function registerResources(server: FastMCP, deps: ResourceDeps): void {
     description: "Suivis, tâches, solutions et documents d'un ticket, chronologiques",
     mimeType: "application/json",
     arguments: [{ name: "id", required: true }],
-    load: async (args) => ({
-      text: JSON.stringify(await service.getTimeline(Number(args.id)), null, 2),
+    load: async (args, auth) => ({
+      text: JSON.stringify(await getService(auth).getTimeline(Number(args.id)), null, 2),
       mimeType: "application/json",
     }),
   });

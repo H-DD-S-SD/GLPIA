@@ -4,6 +4,7 @@ import type { GlpiService } from "../service/service.js";
 import type { ApprovalStore } from "./approval.js";
 import type { EventStore } from "../events/store.js";
 import type { ResolvedConfig } from "../config.js";
+import type { McpAuthSession, SessionScope } from "./scopes.js";
 import { TicketUserType, type TicketRef } from "../glpi/types.js";
 import { GlpiError } from "../glpi/errors.js";
 import {
@@ -21,6 +22,7 @@ export interface ToolDeps {
   approval: ApprovalStore;
   store: EventStore;
   cfg: ResolvedConfig;
+  resolveScope?: (session?: McpAuthSession) => Pick<SessionScope, "service" | "approval">;
 }
 
 /** Sérialise une réponse en JSON (les retours FastMCP peuvent être un string). */
@@ -49,7 +51,12 @@ function guard(
       return await fn(args, ctx);
     } catch (e) {
       if (e instanceof GlpiError) {
-        return json({ error: e.code, message: e.message, status: e.status });
+        return json({
+          error: e.code,
+          message: e.message,
+          status: e.status,
+          ...(e.detail !== undefined ? { detail: e.detail } : {}),
+        });
       }
       return json({ error: "INTERNAL", message: (e as Error).message });
     }
@@ -60,9 +67,11 @@ function guard(
  * Enregistre tous les outils MCP sur le serveur. Les outils d'écriture se
  * terminent par `_plan` (staging) et sont exécutés par `glpi_confirm_action`.
  */
-export function registerTools(server: FastMCP, deps: ToolDeps): void {
-  const { service, approval, cfg } = deps;
+export function registerTools(server: FastMCP<McpAuthSession>, deps: ToolDeps): void {
+  const { cfg, resolveScope } = deps;
   const ro = cfg.writes.readOnly;
+  const getScope = (ctx?: { session?: McpAuthSession }) =>
+    resolveScope ? resolveScope(ctx?.session) : { service: deps.service, approval: deps.approval };
 
   // ============ ÉCRITURE : expressions communes ============
   // Champ nom pour la confirmation
@@ -86,7 +95,8 @@ export function registerTools(server: FastMCP, deps: ToolDeps): void {
       order: z.enum(["ASC", "DESC"]).default("DESC"),
     }),
     annotations: { readOnlyHint: true },
-    execute: guard(async ({ query, statuses, types, assignedToUserId, requesterUserId, categoryId, limit, sort, order }) => {
+    execute: guard(async ({ query, statuses, types, assignedToUserId, requesterUserId, categoryId, limit, sort, order }, ctx) => {
+      const { service } = getScope(ctx);
       const rows = await service.searchTickets({
         query, statuses, types, assignedToUserId, requesterUserId, categoryId,
         limit, sort, order,
@@ -100,7 +110,7 @@ export function registerTools(server: FastMCP, deps: ToolDeps): void {
     description: "Retourne le détail complet d'un ticket GLPI par son id. Lecture seule.",
     parameters: z.object({ id: z.number().int() }),
     annotations: { readOnlyHint: true },
-    execute: guard(async ({ id }) => json(await service.getTicket(id))),
+    execute: guard(async ({ id }, ctx) => json(await getScope(ctx).service.getTicket(id))),
   });
 
   server.addTool({
@@ -108,7 +118,7 @@ export function registerTools(server: FastMCP, deps: ToolDeps): void {
     description: "Timeline chronologique d'un ticket : suivis + tâches + solutions + documents. Lecture seule.",
     parameters: z.object({ id: z.number().int() }),
     annotations: { readOnlyHint: true },
-    execute: guard(async ({ id }) => json(await service.getTimeline(id))),
+    execute: guard(async ({ id }, ctx) => json(await getScope(ctx).service.getTimeline(id))),
   });
 
   server.addTool({
@@ -116,7 +126,7 @@ export function registerTools(server: FastMCP, deps: ToolDeps): void {
     description: "Liste les suivis (mentions) d'un ticket. Lecture seule.",
     parameters: z.object({ id: z.number().int() }),
     annotations: { readOnlyHint: true },
-    execute: guard(async ({ id }) => json(await service.getFollowups(id))),
+    execute: guard(async ({ id }, ctx) => json(await getScope(ctx).service.getFollowups(id))),
   });
 
   server.addTool({
@@ -124,7 +134,7 @@ export function registerTools(server: FastMCP, deps: ToolDeps): void {
     description: "Liste les tâches d'un ticket. Lecture seule.",
     parameters: z.object({ id: z.number().int() }),
     annotations: { readOnlyHint: true },
-    execute: guard(async ({ id }) => json(await service.getTasks(id))),
+    execute: guard(async ({ id }, ctx) => json(await getScope(ctx).service.getTasks(id))),
   });
 
   server.addTool({
@@ -132,7 +142,7 @@ export function registerTools(server: FastMCP, deps: ToolDeps): void {
     description: "Liste les solutions d'un ticket. Lecture seule.",
     parameters: z.object({ id: z.number().int() }),
     annotations: { readOnlyHint: true },
-    execute: guard(async ({ id }) => json(await service.getSolutions(id))),
+    execute: guard(async ({ id }, ctx) => json(await getScope(ctx).service.getSolutions(id))),
   });
 
   server.addTool({
@@ -140,7 +150,7 @@ export function registerTools(server: FastMCP, deps: ToolDeps): void {
     description: "Historique (log) d'un ticket. Lecture seule.",
     parameters: z.object({ id: z.number().int() }),
     annotations: { readOnlyHint: true },
-    execute: guard(async ({ id }) => json(await service.getHistory(id))),
+    execute: guard(async ({ id }, ctx) => json(await getScope(ctx).service.getHistory(id))),
   });
 
   server.addTool({
@@ -148,7 +158,7 @@ export function registerTools(server: FastMCP, deps: ToolDeps): void {
     description: "Recherche des utilisateurs GLPI (nom, prénom, email contiennent). Lecture seule.",
     parameters: z.object({ query: z.string().optional(), limit: z.number().int().min(1).max(100).default(20) }),
     annotations: { readOnlyHint: true },
-    execute: guard(async ({ query, limit }) => json(await service.searchUsers(query, limit))),
+    execute: guard(async ({ query, limit }, ctx) => json(await getScope(ctx).service.searchUsers(query, limit))),
   });
 
   server.addTool({
@@ -157,7 +167,7 @@ export function registerTools(server: FastMCP, deps: ToolDeps): void {
       "Fiche utilisateur GLPI complète : identité, DN LDAP (user_dn), annuaire d'authentification (auths_id + auths_id_name), profil par défaut, titre, localisation, emails (table UserEmail, absents de la fiche brute), état de synchronisation LDAP. Les attributs de l'annuaire AD (mail/title/department/memberof) ne sont PAS stockés par GLPI : les lire par ADSI. Lecture seule.",
     parameters: z.object({ id: z.number().int() }),
     annotations: { readOnlyHint: true },
-    execute: guard(async ({ id }) => json(await service.getUser(id))),
+    execute: guard(async ({ id }, ctx) => json(await getScope(ctx).service.getUser(id))),
   });
 
   server.addTool({
@@ -168,7 +178,7 @@ export function registerTools(server: FastMCP, deps: ToolDeps): void {
       query: z.string().min(1).describe("Serial, n° d'inventaire ou nom du poste (ex: 5XWV4C4, HLDCHA-INFSR)"),
     }),
     annotations: { readOnlyHint: true },
-    execute: guard(async ({ query }) => json(await service.getAssetInfo(query))),
+    execute: guard(async ({ query }, ctx) => json(await getScope(ctx).service.getAssetInfo(query))),
   });
 
   server.addTool({
@@ -183,8 +193,8 @@ export function registerTools(server: FastMCP, deps: ToolDeps): void {
         .describe("Inclure les consommables remis aux postes de l'utilisateur"),
     }),
     annotations: { readOnlyHint: true },
-    execute: guard(async ({ user_id, include_devices }) =>
-      json(await service.getUserConsumables(user_id, { includeDevices: include_devices })),
+    execute: guard(async ({ user_id, include_devices }, ctx) =>
+      json(await getScope(ctx).service.getUserConsumables(user_id, { includeDevices: include_devices })),
     ),
   });
 
@@ -197,7 +207,7 @@ export function registerTools(server: FastMCP, deps: ToolDeps): void {
       limit: z.number().int().min(1).max(100).default(20),
     }),
     annotations: { readOnlyHint: true },
-    execute: guard(async ({ itemtype, query, limit }) => json(await service.searchAssets(itemtype, query, limit))),
+    execute: guard(async ({ itemtype, query, limit }, ctx) => json(await getScope(ctx).service.searchAssets(itemtype, query, limit))),
   });
 
   server.addTool({
@@ -205,7 +215,7 @@ export function registerTools(server: FastMCP, deps: ToolDeps): void {
     description: "Recherche de groupes GLPI. Lecture seule.",
     parameters: z.object({ query: z.string().optional(), limit: z.number().int().min(1).max(100).default(20) }),
     annotations: { readOnlyHint: true },
-    execute: guard(async ({ query, limit }) => json(await service.searchGroups(query, limit))),
+    execute: guard(async ({ query, limit }, ctx) => json(await getScope(ctx).service.searchGroups(query, limit))),
   });
 
   server.addTool({
@@ -213,7 +223,7 @@ export function registerTools(server: FastMCP, deps: ToolDeps): void {
     description: "Recherche d'entités GLPI. Lecture seule.",
     parameters: z.object({ query: z.string().optional(), limit: z.number().int().min(1).max(100).default(20) }),
     annotations: { readOnlyHint: true },
-    execute: guard(async ({ query, limit }) => json(await service.searchEntities(query, limit))),
+    execute: guard(async ({ query, limit }, ctx) => json(await getScope(ctx).service.searchEntities(query, limit))),
   });
 
   server.addTool({
@@ -221,7 +231,7 @@ export function registerTools(server: FastMCP, deps: ToolDeps): void {
     description: "Recherche de catégories de tickets (ITILCategory). Lecture seule.",
     parameters: z.object({ query: z.string().optional(), limit: z.number().int().min(1).max(100).default(20) }),
     annotations: { readOnlyHint: true },
-    execute: guard(async ({ query, limit }) => json(await service.searchCategories(query, limit))),
+    execute: guard(async ({ query, limit }, ctx) => json(await getScope(ctx).service.searchCategories(query, limit))),
   });
 
   server.addTool({
@@ -234,7 +244,7 @@ export function registerTools(server: FastMCP, deps: ToolDeps): void {
       "qu'on ne travaille pas sur la production par erreur. Lecture seule.",
     parameters: z.object({}),
     annotations: { readOnlyHint: true },
-    execute: guard(async () => json(await service.getInstanceInfo())),
+    execute: guard(async (_args, ctx) => json(await getScope(ctx).service.getInstanceInfo())),
   });
 
   // ============ ÉVÉNEMENTS ============
@@ -267,14 +277,14 @@ export function registerTools(server: FastMCP, deps: ToolDeps): void {
       "Liste les actions d'écriture en attente de confirmation utilisateur. Lecture seule.",
     parameters: z.object({}),
     annotations: { readOnlyHint: true },
-    execute: async () => json(approval.list()),
+    execute: async (_args, ctx) => json(getScope(ctx).approval.list()),
   });
 
   server.addTool({
     name: "glpi_cancel_action",
     description: "Annule une action d'écriture en attente (par son action_id) sans rien modifier dans GLPI.",
     parameters: z.object({ action_id: z.string() }),
-    execute: async ({ action_id }) => json({ cancelled: approval.cancel(action_id) }),
+    execute: async ({ action_id }, ctx) => json({ cancelled: getScope(ctx).approval.cancel(action_id) }),
   });
 
   server.addTool({
@@ -282,8 +292,8 @@ export function registerTools(server: FastMCP, deps: ToolDeps): void {
     description:
       "EXÉCUTE une action d'écriture en attente de confirmation. Cette action doit avoir été préparée par un outil '_plan' et présenter un résumé lisible à l'utilisateur ; n'appeler qu'après confirmation explicite. Lève une erreur si l'action est inconnue ou expirée.",
     parameters: z.object({ action_id: z.string() }),
-    execute: async ({ action_id }) => {
-      const { result, action } = await approval.confirm(action_id);
+    execute: async ({ action_id }, ctx) => {
+      const { result, action } = await getScope(ctx).approval.confirm(action_id);
       return json({
         status: "confirmed",
         action: action.summary,
@@ -304,8 +314,9 @@ export function registerTools(server: FastMCP, deps: ToolDeps): void {
       content: z.string().min(1),
       is_private: z.boolean().default(false),
     }),
-    execute: async (args) => {
+    execute: guard(async (args, ctx) => {
       if (ro) return json({ error: "READONLY", message: "Serveur en lecture seule" });
+      const { service, approval } = getScope(ctx);
       const current = await service.getTicket(args.ticket_id);
       const lines = describeFollowup(current, args.content, args.is_private);
       const view = approval.stage({
@@ -315,7 +326,7 @@ export function registerTools(server: FastMCP, deps: ToolDeps): void {
         execute: () => service.addFollowup(args.ticket_id, args.content, args.is_private),
       });
       return pendingJson(view, lines);
-    },
+    }),
   });
 
   server.addTool({
@@ -327,8 +338,9 @@ export function registerTools(server: FastMCP, deps: ToolDeps): void {
       content: z.string().min(1),
       status: statusField.default("solved"),
     }),
-    execute: async (args) => {
+    execute: guard(async (args, ctx) => {
       if (ro) return json({ error: "READONLY", message: "Serveur en lecture seule" });
+      const { service, approval } = getScope(ctx);
       const status = typeof args.status === "string" ? (STATUS_ENUM[args.status] ?? 5) : args.status;
       const current = await service.getTicket(args.ticket_id);
       const lines = describeSolution(current, args.content, status, service);
@@ -339,7 +351,7 @@ export function registerTools(server: FastMCP, deps: ToolDeps): void {
         execute: () => service.addSolution(args.ticket_id, args.content, status),
       });
       return pendingJson(view, lines);
-    },
+    }),
   });
 
   server.addTool({
@@ -360,8 +372,9 @@ export function registerTools(server: FastMCP, deps: ToolDeps): void {
         })
         .refine((f) => Object.keys(f).length > 0, { message: "Au moins un champ à modifier" }),
     }),
-    execute: async (args) => {
+    execute: guard(async (args, ctx) => {
       if (ro) return json({ error: "READONLY", message: "Serveur en lecture seule" });
+      const { service, approval } = getScope(ctx);
       const current = await service.getTicket(args.id);
       const fields: Record<string, unknown> = { ...args.fields } as Record<string, unknown>;
       if (typeof fields.status === "string") fields.status = STATUS_ENUM[fields.status];
@@ -374,7 +387,7 @@ export function registerTools(server: FastMCP, deps: ToolDeps): void {
         execute: () => service.updateTicket(args.id, fields),
       });
       return pendingJson(view, lines);
-    },
+    }),
   });
 
   server.addTool({
@@ -387,8 +400,9 @@ export function registerTools(server: FastMCP, deps: ToolDeps): void {
       groups_id: z.array(z.number().int()).optional().describe("IDs de groupe(s) à assigner"),
       type: z.enum(["assignee", "requester"]).default("assignee"),
     }),
-    execute: async (args) => {
+    execute: guard(async (args, ctx) => {
       if (ro) return json({ error: "READONLY", message: "Serveur en lecture seule" });
+      const { service, approval } = getScope(ctx);
       const t = args.type === "requester" ? TicketUserType.REQUESTER : TicketUserType.ASSIGNEE;
       const current = await service.getTicket(args.ticket_id);
       const assignLabel = await makeAssignmentLabeler(service, current, args.users_id ?? [], args.groups_id ?? []);
@@ -413,7 +427,7 @@ export function registerTools(server: FastMCP, deps: ToolDeps): void {
         },
       });
       return pendingJson(view, lines);
-    },
+    }),
   });
 
   server.addTool({
@@ -432,8 +446,9 @@ export function registerTools(server: FastMCP, deps: ToolDeps): void {
       users_id_assign: z.number().int().optional().describe("Technicien"),
       entities_id: z.number().int().optional(),
     }),
-    execute: async (args) => {
+    execute: guard(async (args, ctx) => {
       if (ro) return json({ error: "READONLY", message: "Serveur en lecture seule" });
+      const { service, approval } = getScope(ctx);
       const fields: Record<string, unknown> = {
         name: args.name,
         content: args.content,
@@ -459,11 +474,9 @@ export function registerTools(server: FastMCP, deps: ToolDeps): void {
         execute: () => service.createTicket(fields),
       });
       return pendingJson(view, lines);
-    },
+    }),
   });
 
-  // Outil utilitaire : mapper les statuts texte.
-  void service;
 }
 
 const STATUS_ENUM: Record<string, number> = {

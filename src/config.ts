@@ -19,6 +19,7 @@ const EnvSchema = z.object({
   GLPI_VERSION: z.enum(["10", "11"]).default("10"),
   GLPI_APP_TOKEN: z.string().default(""),
   GLPI_USER_TOKEN: z.string().default(""),
+  GLPI_USER_TOKEN_FROM_HEADER: Bool(true),
   GLPI_USERNAME: z.string().default(""),
   GLPI_PASSWORD: z.string().default(""),
   GLPI_OAUTH_CLIENT_ID: z.string().default(""),
@@ -60,6 +61,8 @@ export interface ResolvedConfig {
     authMode: GlpiAuthMode;
     /** Durée de vie du cache de lecture (secondes) ; 0 = cache désactivé. */
     readCacheTtlSec: number;
+    /** Autoriser la surcharge du user_token GLPI via les en-têtes HTTP (LibreChat UI). */
+    userTokenFromHeader: boolean;
   };
   mcp: {
     transport: "stdio" | "httpStream";
@@ -121,6 +124,7 @@ export function loadConfig(overrides: Partial<GlpiConfig> = {}): ResolvedConfig 
       apiPrefix,
       authMode,
       readCacheTtlSec: env.GLPI_CACHE_TTL,
+      userTokenFromHeader: env.GLPI_USER_TOKEN_FROM_HEADER,
     },
     mcp: {
       transport: env.MCP_TRANSPORT,

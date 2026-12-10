@@ -48,8 +48,19 @@ Dans LibreChat : **MCP Settings** (panneau latéral) → **+** (**Add MCP**) :
 | **Description** | `Serveur MCP GLPI (tickets, suivis, actifs, confirmation 2 temps)` |
 | **MCP Server URL** | `http://localhost:8443/mcp` (LibreChat natif) **ou** `http://host.docker.internal:8443/mcp` (LibreChat dans Docker sur Windows/macOS) |
 | **Transport** | `Streamable HTTPS` *(ou `SSE` avec `/sse`)* |
-| **Authentication** | `None (Auto-detect)` si `MCP_AUTH_TOKEN` est vide, **ou** `API Key` → format `Bearer` avec la valeur de `MCP_AUTH_TOKEN` |
+| **Authentication** | Voir les 2 modes ci-dessous (`API Key` par utilisateur recommandé, ou `None`) |
 | **I trust this application** | Coché → **Create** |
+
+#### Modes d'authentification dans LibreChat UI
+
+1. **Mode recommandé — Chaque utilisateur fournit sa clé GLPI (`user_token`) :**
+   - Dans `.env` : renseignez `GLPI_URL`, `GLPI_VERSION` et **`GLPI_APP_TOKEN`** (requis par l'API GLPI), puis laissez `GLPI_USER_TOKEN=` et `MCP_AUTH_TOKEN=` **vides**.
+   - Dans LibreChat UI : **Authentication → API Key**, cochez **Each user provides their own key** (ou clé partagée), **Header Format → `Bearer`** *(ou **Custom** `X-GLPI-User-Token`)*.
+   - Quand LibreChat demande la clé à l'utilisateur, saisissez le **User-Token GLPI** (visible dans GLPI : *Préférences utilisateur → Clé d'accès distant / API token*).
+   - GLPIA isole la session GLPI, le cache de lecture et les confirmations d'écriture en attente par utilisateur.
+2. **Mode clé serveur partagée (`GLPI_USER_TOKEN` dans `.env`) :**
+   - Renseignez `GLPI_APP_TOKEN` et `GLPI_USER_TOKEN` dans `.env`.
+   - Dans LibreChat UI : `None (Auto-detect)` si `MCP_AUTH_TOKEN` est vide, **ou** `API Key` → `Bearer` avec la valeur de `MCP_AUTH_TOKEN` (et optionnellement l'en-tête personnalisé `X-GLPI-User-Token` pour surcharger le compte GLPI).
 
 > **Protection SSRF de LibreChat :** si LibreChat bloque les adresses locales/privées
 > (`localhost`, `127.0.0.1`, `host.docker.internal`), vérifiez dans votre `librechat.yaml`

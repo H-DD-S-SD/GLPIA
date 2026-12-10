@@ -823,63 +823,72 @@ export class GlpiService {
 
     // --- Session : identité, profil actif, entité active ---
     let session: Record<string, unknown> = {};
+    let sessionError: string | null = null;
     try {
       const raw = await this.client.getFullSession();
       session = (raw["session"] as Record<string, unknown> | undefined) ?? raw;
-    } catch {
-      /* session illisible : on rend au moins la config résolue */
+    } catch (e) {
+      sessionError = e instanceof Error ? e.message : String(e);
     }
 
-    // --- Profils et entités de l'utilisateur connecté ---
+    // --- Profils, entités, version et empreinte (si session active) ---
     let profiles: unknown[] = [];
-    try {
-      const raw = await this.client.getMyProfiles();
-      profiles = (raw["myprofiles"] as unknown[] | undefined) ?? [];
-    } catch {
-      /* best effort */
-    }
     let entities: unknown[] = [];
-    try {
-      const raw = await this.client.getMyEntities();
-      entities = (raw["myentities"] as unknown[] | undefined) ?? [];
-    } catch {
-      /* best effort */
-    }
-
-    // --- Version du serveur GLPI + nom d'application ---
-    // Deux sources, dans l'ordre : getGlpiConfig (lisible même sans droits sur
-    // l'itemtype Config) puis l'itemtype Config en repli. Sur la production, la
-    // lecture de Config est refusée (403 ERROR_RIGHT_MISSING) pour un Admin.
     let glpiVersion: string | null = null;
     let appName: string | null = null;
-    try {
-      const cfg = await this.client.getGlpiConfig();
-      const glpi = (cfg["cfg_glpi"] as Record<string, unknown> | undefined) ?? {};
-      appName = typeof glpi["app_name"] === "string" ? glpi["app_name"] : null;
-      const v = glpi["version"];
-      if (v !== undefined && v !== null) glpiVersion = String(v);
-    } catch {
-      /* best effort */
-    }
-    if (glpiVersion === null) {
-      try {
-        const rows = await this.client.getAllItems("Config");
-        const v = rows.find((r) => r["name"] === "version");
-        glpiVersion = v ? String(v["value"]) : null;
-      } catch {
-        /* Config non lisible : la version reste inconnue */
-      }
-    }
+    let tickets: number | null = null;
+    let users: number | null = null;
+    let computers: number | null = null;
+    let entityCount: number | null = null;
 
-    // --- Empreinte de volume : distingue immédiatement prod et test ---
-    const [tickets, users, computers, entityCount] = await Promise.all([
-      this.client.countItems("Ticket"),
-      this.client.countItems("User"),
-      this.client.countItems("Computer"),
-      this.client.countItems("Entity"),
-    ]);
+    if (!sessionError) {
+      try {
+        const raw = await this.client.getMyProfiles();
+        profiles = (raw["myprofiles"] as unknown[] | undefined) ?? [];
+      } catch {
+        /* best effort */
+      }
+      try {
+        const raw = await this.client.getMyEntities();
+        entities = (raw["myentities"] as unknown[] | undefined) ?? [];
+      } catch {
+        /* best effort */
+      }
+
+      // Deux sources, dans l'ordre : getGlpiConfig (lisible même sans droits sur
+      // l'itemtype Config) puis l'itemtype Config en repli.
+      try {
+        const cfg = await this.client.getGlpiConfig();
+        const glpi = (cfg["cfg_glpi"] as Record<string, unknown> | undefined) ?? {};
+        appName = typeof glpi["app_name"] === "string" ? glpi["app_name"] : null;
+        const v = glpi["version"];
+        if (v !== undefined && v !== null) glpiVersion = String(v);
+      } catch {
+        /* best effort */
+      }
+      if (glpiVersion === null) {
+        try {
+          const rows = await this.client.getAllItems("Config");
+          const v = rows.find((r) => r["name"] === "version");
+          glpiVersion = v ? String(v["value"]) : null;
+        } catch {
+          /* Config non lisible : la version reste inconnue */
+        }
+      }
+
+      [tickets, users, computers, entityCount] = await Promise.all([
+        this.client.countItems("Ticket"),
+        this.client.countItems("User"),
+        this.client.countItems("Computer"),
+        this.client.countItems("Entity"),
+      ]);
+    }
 
     const activeProfile = (session["glpiactiveprofile"] as Record<string, unknown> | undefined) ?? {};
+    const sessionActive =
+      sessionError === null &&
+      session["glpiID"] !== undefined &&
+      session["glpiID"] !== null;
 
     return {
       instance: {
@@ -890,10 +899,15 @@ export class GlpiService {
         auth_mode: g.authMode,
         verify_tls: g.verifyTls,
         read_only: this.cfg.writes.readOnly,
+        configured: this.client.configured,
+        has_app_token: this.client.hasAppToken,
+        has_user_token: this.client.hasUserToken,
         glpi_version: glpiVersion,
         app_name: appName,
       },
       session: {
+        active: sessionActive,
+        error: sessionError,
         user_id: session["glpiID"] ?? null,
         login: session["glpiname"] ?? null,
         realname: session["glpirealname"] ?? null,

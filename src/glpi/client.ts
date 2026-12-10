@@ -37,14 +37,15 @@ export class GlpiClient {
   private readCache = new Map<string, { at: number; value: unknown }>();
   private readonly insecureDispatcher?: Agent;
 
-  constructor(cfg: ResolvedConfig) {
+  constructor(cfg: ResolvedConfig, overrides?: { userToken?: string }) {
     this.url = cfg.glpi.url;
     this.prefix = cfg.glpi.apiPrefix;
     this.verifyTls = cfg.glpi.verifyTls;
     this.authMode = cfg.glpi.authMode;
     this.cacheTtlMs = Math.max(0, cfg.glpi.readCacheTtlSec) * 1000;
     this.appToken = cfg.env.GLPI_APP_TOKEN;
-    this.userToken = cfg.env.GLPI_USER_TOKEN;
+    this.userToken =
+      overrides?.userToken !== undefined ? overrides.userToken : cfg.env.GLPI_USER_TOKEN;
     this.username = cfg.env.GLPI_USERNAME;
     this.password = cfg.env.GLPI_PASSWORD;
     this.oauthClientId = cfg.env.GLPI_OAUTH_CLIENT_ID;
@@ -60,6 +61,14 @@ export class GlpiClient {
       return Boolean(this.oauthClientId && this.oauthClientSecret);
     }
     return Boolean(this.appToken && (this.userToken || (this.username && this.password)));
+  }
+
+  get hasAppToken(): boolean {
+    return Boolean(this.appToken);
+  }
+
+  get hasUserToken(): boolean {
+    return Boolean(this.userToken);
   }
 
   private endpoint(path: string): string {
@@ -78,6 +87,12 @@ export class GlpiClient {
   }
 
   private async initSession(): Promise<void> {
+    if (!this.userToken && !(this.username && this.password)) {
+      throw new GlpiNotConfiguredError(
+        "Aucun identifiant utilisateur GLPI fourni (définir GLPI_USER_TOKEN, GLPI_USERNAME/GLPI_PASSWORD, ou transmettre la clé user_token via l'en-tête HTTP LibreChat).",
+      );
+    }
+
     const authHeader =
       this.userToken.length > 0
         ? `user_token ${this.userToken}`
@@ -90,8 +105,23 @@ export class GlpiClient {
     if (this.appToken) headers["App-Token"] = this.appToken;
 
     const res = await this.raw("POST", "initSession", { headers });
-    const data = (await res.json()) as { session_token?: string };
-    if (!data.session_token) {
+    const text = await res.text();
+    let data: unknown = null;
+    if (text) {
+      try {
+        data = JSON.parse(text);
+      } catch {
+        data = text;
+      }
+    }
+    if (!res.ok) {
+      throw httpErrorFrom(res.status, data);
+    }
+    const token =
+      data && typeof data === "object" && !Array.isArray(data)
+        ? (data as { session_token?: string }).session_token
+        : undefined;
+    if (!token) {
       throw new GlpiError(
         "GLPI_AUTH_FAILED",
         "GLPI n'a pas retourné de session_token",
@@ -99,7 +129,7 @@ export class GlpiClient {
         data,
       );
     }
-    this.sessionToken = data.session_token;
+    this.sessionToken = token;
     this.profileElevated = false;
   }
 
