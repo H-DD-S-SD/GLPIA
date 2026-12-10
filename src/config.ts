@@ -7,7 +7,8 @@ export type ToolGroup = "read" | "write" | "events" | "approval";
 export const ALL_TOOL_GROUPS: readonly ToolGroup[] = ["read", "write", "events", "approval"] as const;
 
 export const DEFAULT_MCP_INSTRUCTIONS = [
-  "GLPIA — serveur MCP pour l'ITSM GLPI (10 et 11).",
+  "GLPIA — serveur MCP multi-utilisateur pour l'ITSM GLPI (10 et 11).",
+  "Chaque utilisateur fournit sa propre clé API GLPI (user_token) depuis son frontend (en-tête Authorization ou X-GLPI-User-Token).",
   "Toutes les réponses sont normalisées en champs nommés avec libellés humains et identifiants.",
   "RÈGLE DE SÉCURITÉ : aucune écriture n'est immédiate. Chaque outil *_plan prépare une action",
   "et renvoie un pending_id + un récapitulatif lisible. Présente ce récapitulatif à l'utilisateur",
@@ -60,14 +61,12 @@ const csvList = (def: string[]) =>
 
 const RawConfigSchema = z.object({
   // --- Connexion & client GLPI (@pablo/glpi-api) ---
+  // Note : aucun user_token n'est stocké dans .env (architecture multi-utilisateur :
+  // chaque utilisateur transmet sa propre clé API GLPI depuis le frontend MCP).
   GLPI_URL: z.string().url("GLPI_URL doit être une URL valide (ex. https://glpi.exemple.fr)"),
   GLPI_VERSION: z.enum(["10", "11"]).default("10"),
   GLPI_API_PREFIX: z.string().optional().default(""),
   GLPI_APP_TOKEN: z.string().optional().default(""),
-  GLPI_USER_TOKEN: z.string().optional().default(""),
-  GLPI_USER_TOKEN_FROM_HEADER: boolStr(true),
-  GLPI_USERNAME: z.string().optional().default(""),
-  GLPI_PASSWORD: z.string().optional().default(""),
   GLPI_VERIFY_TLS: boolStr(false),
   GLPI_TIMEOUT_MS: intStr(15_000, 1_000),
   GLPI_AUTO_ELEVATE_PROFILE: boolStr(true),
@@ -91,10 +90,10 @@ const RawConfigSchema = z.object({
   GLPI_PENDING_TTL: intStr(300, 10),
   GLPI_DEFAULT_FOLLOWUP_PRIVATE: boolStr(false),
 
-  // --- Serveur MCP & personnalisation ---
+  // --- Serveur MCP & personnalisation (multi-utilisateur HTTP par défaut) ---
   MCP_SERVER_NAME: z.string().optional().default("glpia"),
   MCP_INSTRUCTIONS: z.string().optional().default(""),
-  MCP_TRANSPORT: z.enum(["stdio", "httpStream"]).default("stdio"),
+  MCP_TRANSPORT: z.enum(["stdio", "httpStream"]).default("httpStream"),
   // Écoute locale par défaut (127.0.0.1) ; passer 0.0.0.0 en Docker/LAN si souhaité.
   MCP_HTTP_HOST: z.string().default("127.0.0.1"),
   MCP_HTTP_PORT: intStr(8443, 1),
@@ -102,6 +101,7 @@ const RawConfigSchema = z.object({
   MCP_HTTP_STATELESS: boolStr(false),
   MCP_AUTH_TOKEN: z.string().optional().default(""),
   MCP_MAX_SCOPES: intStr(200, 1),
+  MCP_SCOPE_IDLE_TTL: intStr(1_800, 0),
   MCP_ENABLED_TOOL_GROUPS: csvList([...ALL_TOOL_GROUPS]),
   MCP_DISABLED_TOOLS: csvList([]),
   MCP_EXPOSE_RESOURCES: boolStr(true),
@@ -122,12 +122,8 @@ export interface ResolvedConfig {
     url: string;
     version: "10" | "11";
     apiPrefix: string;
-    authMode: "session";
+    authMode: "per-user-header";
     appToken: string;
-    userToken: string;
-    userTokenFromHeader: boolean;
-    username: string;
-    password: string;
     verifyTls: boolean;
     timeoutMs: number;
     autoElevateProfile: boolean;
@@ -161,6 +157,7 @@ export interface ResolvedConfig {
     httpStateless: boolean;
     authToken: string;
     maxScopes: number;
+    scopeIdleTtlSec: number;
     enabledToolGroups: ToolGroup[];
     disabledTools: string[];
     exposeResources: boolean;
@@ -195,10 +192,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ResolvedConfig
         : "/apirest.php";
 
   const hasAppToken = c.GLPI_APP_TOKEN.trim().length > 0;
-  const hasUserCred =
-    c.GLPI_USER_TOKEN.trim().length > 0 ||
-    (c.GLPI_USERNAME.trim().length > 0 && c.GLPI_PASSWORD.length > 0);
-  const configured = hasAppToken && hasUserCred;
+  // En mode multi-utilisateur, le serveur est configuré dès que GLPI_URL et GLPI_APP_TOKEN sont fournis.
+  // Chaque utilisateur fournit son propre user_token dans les en-têtes HTTP du frontend.
+  const configured = hasAppToken;
 
   // Si GLPI_ACTIVE_ENTITY_ID n'est pas fourni du tout, on garde le comportement GLPI par défaut (0 = Entité racine).
   const activeEntityId =
@@ -221,12 +217,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ResolvedConfig
       url: c.GLPI_URL.replace(/\/+$/, ""),
       version: c.GLPI_VERSION,
       apiPrefix,
-      authMode: "session",
+      authMode: "per-user-header",
       appToken: c.GLPI_APP_TOKEN.trim(),
-      userToken: c.GLPI_USER_TOKEN.trim(),
-      userTokenFromHeader: c.GLPI_USER_TOKEN_FROM_HEADER,
-      username: c.GLPI_USERNAME.trim(),
-      password: c.GLPI_PASSWORD,
       verifyTls: c.GLPI_VERIFY_TLS,
       timeoutMs: c.GLPI_TIMEOUT_MS,
       autoElevateProfile: c.GLPI_AUTO_ELEVATE_PROFILE,
@@ -262,6 +254,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ResolvedConfig
       httpStateless: c.MCP_HTTP_STATELESS,
       authToken: c.MCP_AUTH_TOKEN.trim(),
       maxScopes: c.MCP_MAX_SCOPES,
+      scopeIdleTtlSec: c.MCP_SCOPE_IDLE_TTL,
       enabledToolGroups: finalGroups,
       disabledTools: c.MCP_DISABLED_TOOLS,
       exposeResources: c.MCP_EXPOSE_RESOURCES,
@@ -287,9 +280,6 @@ export function toGlpiClientConfig(
     version: cfg.glpi.version,
     apiPrefix: cfg.glpi.apiPrefix,
     appToken: cfg.glpi.appToken,
-    userToken: cfg.glpi.userToken,
-    username: cfg.glpi.username,
-    password: cfg.glpi.password,
     verifyTls: cfg.glpi.verifyTls,
     timeoutMs: cfg.glpi.timeoutMs,
     readCacheTtlSec: cfg.glpi.cacheTtlSec,
@@ -325,6 +315,7 @@ export function publicConfigView(cfg: ResolvedConfig): Record<string, unknown> {
       url: cfg.glpi.url,
       version: cfg.glpi.version,
       api_prefix: cfg.glpi.apiPrefix,
+      auth_mode: cfg.glpi.authMode,
       verify_tls: cfg.glpi.verifyTls,
       timeout_ms: cfg.glpi.timeoutMs,
       auto_elevate_profile: cfg.glpi.autoElevateProfile,
@@ -333,11 +324,8 @@ export function publicConfigView(cfg: ResolvedConfig): Record<string, unknown> {
       active_entity_recursive: cfg.glpi.activeEntityRecursive,
       cache_ttl_sec: cfg.glpi.cacheTtlSec,
       cache_max_entries: cfg.glpi.cacheMaxEntries,
-      user_token_from_header: cfg.glpi.userTokenFromHeader,
       configured: cfg.glpi.configured,
       has_app_token: cfg.glpi.appToken.length > 0,
-      has_user_token: cfg.glpi.userToken.length > 0,
-      has_basic_credentials: cfg.glpi.username.length > 0 && cfg.glpi.password.length > 0,
     },
     service: {
       name_cache_ttl_sec: cfg.service.nameCacheTtlSec,
@@ -351,6 +339,7 @@ export function publicConfigView(cfg: ResolvedConfig): Record<string, unknown> {
       hide_write_tools_in_readonly: cfg.writes.hideWriteToolsInReadOnly,
       pending_ttl_sec: cfg.writes.pendingTtlSec,
       default_followup_private: cfg.writes.defaultFollowupPrivate,
+      frontend_readonly_override_supported: true,
     },
     mcp: {
       server_name: cfg.mcp.serverName,
@@ -361,6 +350,7 @@ export function publicConfigView(cfg: ResolvedConfig): Record<string, unknown> {
       http_stateless: cfg.mcp.httpStateless,
       auth_enabled: cfg.mcp.authToken.length > 0,
       max_scopes: cfg.mcp.maxScopes,
+      scope_idle_ttl_sec: cfg.mcp.scopeIdleTtlSec,
       enabled_tool_groups: cfg.mcp.enabledToolGroups,
       disabled_tools: cfg.mcp.disabledTools,
       expose_resources: cfg.mcp.exposeResources,

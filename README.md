@@ -1,10 +1,56 @@
-# GLPIA — Serveur MCP personnalisable pour GLPI (10 & 11)
+# GLPIA — Serveur MCP multi-utilisateur pour GLPI (10 & 11)
 
-Serveur [Model Context Protocol (MCP)](https://modelcontextprotocol.io) dédié à l'ITSM **GLPI** (REST v10 `/apirest.php` et v11 `/api.php/v1`), conçu pour être directement consommable par un LLM (**toutes les sorties sont normalisées en champs nommés avec libellés humains + identifiants, sans clés numériques brutes ni HTML**) et sécurisé par défaut (**lecture seule par défaut**, **écriture en 2 temps `plan → confirm`**).
+Serveur [Model Context Protocol (MCP)](https://modelcontextprotocol.io) dédié à l'ITSM **GLPI** (REST v10 `/apirest.php` et v11 `/api.php/v1`), conçu pour être directement consommable par un LLM (**sorties normalisées en champs nommés avec libellés humains + identifiants, sans clés numériques brutes ni HTML**) et sécurisé par défaut (**multi-utilisateur strict sans compte de service**, **lecture seule globale par défaut**, **option lecture seule côté frontend**, **écriture en 2 temps `plan → confirm`**).
 
-L'accès HTTP et la couche métier GLPI sont découplés dans le paquet indépendant **[`@pablo/glpi-api`](https://forgejo.home.lab/pablo/glpi-api)** :
-- `pablo/glpi-api` : client REST, session, cache, élévation profil/entité, recherche dynamique, normalisation LLM.
-- `pablo/GLPIA` : serveur MCP (`stdio` et `httpStream`/SSE), approbation en 2 temps, isolation multi-utilisateur LibreChat, collecte d'événements SQLite dédupliqués, ressources MCP et configuration complète.
+L'accès HTTP et la couche métier GLPI sont découplés dans le paquet indépendant **[`@pablo/glpi-api`](https://forgejo.home.lab/pablo/glpi-api)** (`v0.2.0`) :
+- `pablo/glpi-api` : client REST, session, cache, élévation profil/entité, recherche dynamique, normalisation LLM, couverture complète tickets / KB / problèmes / changements / parc / référentiels.
+- `pablo/GLPIA` : serveur MCP (`httpStream`/SSE par défaut et `stdio`), isolation multi-utilisateur stricte par `user_token` (sessions, caches et files d'approbation isolés avec éviction LRU + TTL d'inactivité), durcissement lecture seule côté frontend, approbation en 2 temps et ressources MCP.
+
+## Architecture multi-utilisateur (zéro `user_token` dans `.env`)
+
+**GLPIA ne stocke aucun `user_token` ni compte de service dans `.env`.**
+
+1. Le serveur ne configure que `GLPI_URL`, `GLPI_VERSION` et `GLPI_APP_TOKEN` (le client API de l'instance GLPI).
+2. Chaque utilisateur saisit **sa propre clé API personnelle GLPI** (*GLPI > Préférences > Accès distant > Clé API*) dans le frontend MCP (ex. LibreChat `customUserVars`).
+3. Le frontend transmet la clé sur chaque requête HTTP via :
+   - `Authorization: Bearer <user_token>` (ou `user_token <user_token>` / `X-API-Key`) quand `MCP_AUTH_TOKEN` est vide ;
+   - ou `X-GLPI-User-Token: <user_token>` / `User-Token: <user_token>` (toujours acceptés, y compris quand `MCP_AUTH_TOKEN` protège l'endpoint).
+4. Sans `user_token`, la découverte MCP (`initialize`, `tools/list`, `glpi://config`, `glpi_get_instance_info`) fonctionne normalement, et tout appel à des données GLPI renvoie une erreur explicite `MISSING_USER_TOKEN` (`401`).
+5. Chaque utilisateur dispose de son propre `GlpiClient`, de sa session GLPI (`session_token` soumis exactement à ses droits GLPI), de son cache de lecture et de sa file d'approbation `*_plan`, nettoyés automatiquement après `MCP_SCOPE_IDLE_TTL` secondes d'inactivité (`killSession`).
+
+### Option lecture seule côté frontend
+
+En complément du verrou global `GLPI_READONLY`, le frontend peut durcir une connexion ou un connecteur en lecture seule :
+- **En-tête HTTP** : `X-GLPI-Readonly: true` (ou `1` / `yes` / `on`)
+- **Paramètre d'URL** : `/mcp?readonly=true`
+
+Ce paramètre peut **uniquement durcir** vers la lecture seule (il ne peut jamais affaiblir un serveur démarré avec `GLPI_READONLY=true`).
+
+### Exemple LibreChat (`librechat.yaml`)
+
+```yaml
+mcpServers:
+  glpi:
+    type: streamable-http
+    url: http://127.0.0.1:8443/mcp
+    headers:
+      Authorization: "Bearer {{GLPI_API_KEY}}"
+    customUserVars:
+      GLPI_API_KEY:
+        title: "Clé API personnelle GLPI"
+        description: "GLPI > Préférences > Accès distant > Clé API"
+
+  # Optionnel : second connecteur forcé en lecture seule côté frontend
+  glpi-readonly:
+    type: streamable-http
+    url: http://127.0.0.1:8443/mcp?readonly=true
+    headers:
+      Authorization: "Bearer {{GLPI_API_KEY}}"
+      X-GLPI-Readonly: "true"
+    customUserVars:
+      GLPI_API_KEY:
+        title: "Clé API personnelle GLPI (lecture seule)"
+```
 
 ## Installation rapide (`install.sh`)
 
@@ -23,24 +69,29 @@ Mode non-interactif (CI / script / serveur) :
   --glpi-url https://glpi.exemple.fr \
   --glpi-version 11 \
   --app-token "$GLPI_APP_TOKEN" \
-  --user-token "$GLPI_USER_TOKEN" \
   --transport httpStream --host 127.0.0.1 --port 8443 \
   --readonly true
 ```
 
-Le script vérifie Node >= 22.5, configure `.npmrc` et `NODE_EXTRA_CA_CERTS` (pour `@pablo/glpi-api`), installe les dépendances, compile TypeScript, génère `.env` (permissions `600`) et valide la configuration effective via `node dist/index.js --print-config`.
+Le script vérifie Node >= 22.5, configure `.npmrc` et `NODE_EXTRA_CA_CERTS` (pour `@pablo/glpi-api`), installe les dépendances, compile TypeScript, génère `.env` (permissions `600`, sans `user_token`) et valide la configuration effective via `node dist/index.js --print-config`.
 
-## Démarrage & options CLI
+## Démarrage, mise à jour & options CLI
 
 ```bash
-# Stdio (Claude Desktop, Hermes, Cursor...)
+# HTTP Stream / SSE multi-utilisateur (défaut)
 npm start
-
-# HTTP Stream / SSE (LibreChat, Docker, réseau)
+# ou explicitement :
 npm run start:http
+
+# Transport stdio (CLI local / inspection)
+node dist/index.js --stdio
 
 # Afficher la configuration effective (sans aucun secret)
 node dist/index.js --print-config
+
+# Vérifier / appliquer une mise à jour depuis Forgejo Releases
+node dist/index.js --update --check
+node dist/index.js --update
 
 # Surcharger des paramètres au lancement
 node dist/index.js --http --host 127.0.0.1 --port 8443 --readwrite --tool-groups read,write,approval
@@ -48,20 +99,21 @@ node dist/index.js --http --host 127.0.0.1 --port 8443 --readwrite --tool-groups
 
 ## Personnalisation (`.env`)
 
-Voir [`.env.example`](.env.example) pour la liste complète des paramètres exportés :
-- **Client GLPI** : `GLPI_URL`, `GLPI_VERSION`, `GLPI_API_PREFIX`, `GLPI_APP_TOKEN`, `GLPI_USER_TOKEN`, `GLPI_USER_TOKEN_FROM_HEADER`, `GLPI_USERNAME`, `GLPI_PASSWORD`, `GLPI_VERIFY_TLS`, `GLPI_TIMEOUT_MS`, `GLPI_AUTO_ELEVATE_PROFILE`, `GLPI_PROFILE_PREFERENCE`, `GLPI_ACTIVE_ENTITY_ID`, `GLPI_ACTIVE_ENTITY_RECURSIVE`, `GLPI_CACHE_TTL`, `GLPI_CACHE_MAX_ENTRIES`.
+Voir [`.env.example`](.env.example) pour la liste complète des paramètres :
+- **Client GLPI** : `GLPI_URL`, `GLPI_VERSION`, `GLPI_API_PREFIX`, `GLPI_APP_TOKEN`, `GLPI_VERIFY_TLS`, `GLPI_TIMEOUT_MS`, `GLPI_AUTO_ELEVATE_PROFILE`, `GLPI_PROFILE_PREFERENCE`, `GLPI_ACTIVE_ENTITY_ID`, `GLPI_ACTIVE_ENTITY_RECURSIVE`, `GLPI_CACHE_TTL`, `GLPI_CACHE_MAX_ENTRIES`.
 - **Sorties LLM** : `GLPI_NAME_CACHE_TTL`, `GLPI_STRIP_HTML`, `GLPI_INCLUDE_RAW`, `GLPI_DEFAULT_LIMIT`, `GLPI_MAX_LIMIT`.
 - **Sécurité & écritures** : `GLPI_READONLY` (`true` par défaut), `GLPI_HIDE_WRITE_TOOLS_IN_READONLY`, `GLPI_PENDING_TTL`, `GLPI_DEFAULT_FOLLOWUP_PRIVATE`.
-- **Serveur MCP** : `MCP_SERVER_NAME`, `MCP_INSTRUCTIONS`, `MCP_TRANSPORT`, `MCP_HTTP_HOST` (`127.0.0.1` par défaut), `MCP_HTTP_PORT`, `MCP_HTTP_ENDPOINT`, `MCP_HTTP_STATELESS`, `MCP_AUTH_TOKEN`, `MCP_MAX_SCOPES`, `MCP_ENABLED_TOOL_GROUPS`, `MCP_DISABLED_TOOLS`, `MCP_EXPOSE_RESOURCES`.
-- **Événements & logs** : `GLPI_DATA_DIR`, `GLPI_EVENT_POLL_INTERVAL`, `GLPI_EVENT_LOOKBACK`, `GLPI_EVENT_POLL_LIMIT`, `GLPI_EVENT_PRUNE_DAYS`, `LOG_LEVEL`.
+- **Serveur MCP** : `MCP_SERVER_NAME`, `MCP_INSTRUCTIONS`, `MCP_TRANSPORT` (`httpStream` par défaut), `MCP_HTTP_HOST` (`127.0.0.1` par défaut), `MCP_HTTP_PORT`, `MCP_HTTP_ENDPOINT`, `MCP_HTTP_STATELESS`, `MCP_AUTH_TOKEN`, `MCP_MAX_SCOPES` (`200`), `MCP_SCOPE_IDLE_TTL` (`1800`s), `MCP_ENABLED_TOOL_GROUPS`, `MCP_DISABLED_TOOLS`, `MCP_EXPOSE_RESOURCES`.
+- **Événements & logs** : `GLPI_DATA_DIR`, `GLPI_EVENT_POLL_INTERVAL` (`0`), `GLPI_EVENT_LOOKBACK`, `GLPI_EVENT_POLL_LIMIT`, `GLPI_EVENT_PRUNE_DAYS`, `LOG_LEVEL`.
 
-## Outils MCP exposés (31 outils)
+## Outils MCP exposés (56 outils — 100 % de `@pablo/glpi-api`)
 
-### Lecture (20 outils — groupe `read`)
+### Lecture (35 outils — groupe `read`)
 | Outil | Rôle |
 | --- | --- |
-| `glpi_get_instance_info` | Diagnostic instance GLPI, session active, compteurs et `mcp_config` sans secrets |
-| `glpi_search_tickets` | Recherche multicritère de tickets (statuts/types par code ou nom, dates, groupes, entité, catégorie) |
+| `glpi_get_instance_info` | Diagnostic instance GLPI, session active, compteurs, mode lecture seule effectif et `mcp_config` sans secrets |
+| `glpi_whoami` | Identité GLPI complète de l'utilisateur courant (profil actif, profils, entité active, entités) |
+| `glpi_search_tickets` | Recherche multicritère de tickets (statuts/types par code ou nom, `mine`: requester/assignee/observer, dates, groupes, entité, catégorie) |
 | `glpi_get_ticket` | Fiche complète d'un ticket (description texte clair, acteurs & groupes résolus, libellés) |
 | `glpi_get_ticket_timeline` | Timeline chronologique unifiée (suivis, tâches, solutions, documents, validations) |
 | `glpi_get_ticket_followups` | Suivis et notes privées d'un ticket |
@@ -70,40 +122,64 @@ Voir [`.env.example`](.env.example) pour la liste complète des paramètres expo
 | `glpi_get_ticket_documents` | Documents / pièces jointes liés à un ticket |
 | `glpi_get_ticket_validations` | Demandes d'approbation (`TicketValidation`) d'un ticket |
 | `glpi_get_ticket_history` | Journal d'audit décodé (action, champ, valeurs avant/après annotées) |
+| `glpi_get_ticket_linked_items` | Équipements/actifs (`Item_Ticket`) liés à un ticket |
+| `glpi_get_ticket_links` | Relations ticket-à-ticket (`Ticket_Ticket` : lié, doublon, parent, enfant) |
+| `glpi_search_knowbase` | Recherche dans la base de connaissances (`KnowbaseItem`) |
+| `glpi_get_knowbase_item` | Lecture d'un article complet de la base de connaissances |
+| `glpi_search_problems` | Recherche de problèmes ITIL (`Problem`) |
+| `glpi_get_problem` | Fiche détaillée d'un problème ITIL |
+| `glpi_search_changes` | Recherche de changements ITIL (`Change`) |
+| `glpi_get_change` | Fiche détaillée d'un changement ITIL |
 | `glpi_search_users` | Recherche utilisateurs par login, prénom, nom ou email |
 | `glpi_get_user` | Fiche utilisateur normalisée (emails, téléphones, auth/LDAP, profil/entité/lieu) |
 | `glpi_search_groups` | Recherche groupes GLPI avec rôles |
 | `glpi_get_group` | Fiche détaillée d'un groupe GLPI |
 | `glpi_search_entities` | Recherche entités GLPI (avec IDs garantis dont `0`) |
 | `glpi_search_categories` | Recherche catégories ITIL |
-| `glpi_search_assets` | Recherche matériel (Computer, Monitor, Printer, Phone, Peripheral, NetworkEquipment, Software) |
+| `glpi_search_locations` | Recherche lieux / sites GLPI (`Location`) |
+| `glpi_search_suppliers` | Recherche fournisseurs (`Supplier`) |
+| `glpi_search_contracts` | Recherche contrats (`Contract`) |
+| `glpi_search_assets` | Recherche matériel (Computer, Monitor, NetworkEquipment, Printer, Phone, Peripheral, Software, Rack, Enclosure, PDU, Cluster, Appliance) |
+| `glpi_get_asset` | Fiche générique normalisée d'un équipement par `itemtype` et `id` |
 | `glpi_get_computer` | Fiche complète d'un poste informatique |
+| `glpi_get_computer_software` | Logiciels et versions installés sur un poste informatique |
 | `glpi_get_asset_info` | Vue synthétique d'un poste par serial/inventaire/nom + utilisateur + périphériques + consommables |
 | `glpi_get_user_consumables` | Consommables attribués à un utilisateur (directs + via ses postes) |
+| `glpi_get_search_fields` | Découverte des options de recherche (`listSearchOptions`) d'un itemtype GLPI |
 
-### Écriture sécurisée en 2 temps (6 outils — groupe `write`, exige `GLPI_READONLY=false`)
+### Écriture sécurisée en 2 temps (16 outils — groupe `write`, exige écriture autorisée)
 | Outil | Rôle |
 | --- | --- |
 | `glpi_create_ticket_plan` | Prépare la création d'un ticket |
 | `glpi_update_ticket_plan` | Prépare la modification d'un ticket (diff avant → après) |
 | `glpi_add_followup_plan` | Prépare un suivi public ou une note privée |
+| `glpi_update_followup_plan` | Prépare la modification d'un suivi existant |
 | `glpi_add_task_plan` | Prépare une tâche (`TicketTask`) |
+| `glpi_update_task_plan` | Prépare la modification d'une tâche existante |
 | `glpi_add_solution_plan` | Prépare une solution (`ITILSolution`) + clôture optionnelle |
+| `glpi_add_validation_plan` | Prépare une demande d'approbation (`TicketValidation`) |
+| `glpi_update_validation_plan` | Prépare la réponse à une demande d'approbation (accord/refus/commentaire) |
 | `glpi_assign_ticket_plan` | Prépare l'assignation utilisateurs/groupes (`assignee`, `requester`, `observer`) |
+| `glpi_unassign_ticket_plan` | Prépare le retrait d'utilisateurs/groupes d'un ticket |
+| `glpi_link_ticket_item_plan` | Prépare la liaison d'un équipement (`Item_Ticket`) à un ticket |
+| `glpi_unlink_ticket_item_plan` | Prépare la suppression d'une liaison équipement-ticket |
+| `glpi_link_tickets_plan` | Prépare un lien entre deux tickets (lié, doublon, parent, enfant) |
+| `glpi_upload_ticket_document_plan` | Prépare l'envoi et l'attachement d'un document (`base64`) à un ticket |
+| `glpi_delete_ticket_plan` | Prépare la mise à la corbeille ou la purge définitive d'un ticket |
 
 ### Approbation (3 outils — groupe `approval`)
-- `glpi_pending_actions` : liste les actions préparées en attente.
+- `glpi_pending_actions` : liste les actions préparées en attente pour la session courante.
 - `glpi_confirm_action` : exécute une action préparée (`pending_id`) après validation humaine.
 - `glpi_cancel_action` : annule une action préparée sans appeler GLPI.
 
 ### Événements (2 outils — groupe `events`)
-- `glpi_events_pending` : liste les événements non consommés détectés par polling.
+- `glpi_events_pending` : liste les événements non consommés en base SQLite.
 - `glpi_events_consume` : marque des IDs d'événements comme consommés.
 
 ### Ressources MCP (`MCP_EXPOSE_RESOURCES=true`)
 - `glpi://config` : configuration effective du serveur MCP (sans secrets).
-- `glpi://tickets/{id}` : fiche normalisée d'un ticket.
-- `glpi://tickets/{id}/timeline` : timeline chronologique d'un ticket.
+- `glpi://tickets/{id}` : fiche normalisée d'un ticket (avec `user_token` utilisateur).
+- `glpi://tickets/{id}/timeline` : timeline chronologique d'un ticket (avec `user_token` utilisateur).
 - `glpi://events/pending` : événements en attente.
 
 ## Tests

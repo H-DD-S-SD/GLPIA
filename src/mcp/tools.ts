@@ -4,7 +4,9 @@ import {
   GlpiError,
   SolutionApprovalStatus,
   TaskState,
+  TicketLinkType,
   TicketUserType,
+  ValidationStatus,
   fieldToItemtype,
   idValues,
   parseStatusValue,
@@ -28,7 +30,11 @@ import {
   type AssignmentLabeler,
   type ValueLabeler,
 } from "./describe.js";
-import type { McpAuthSession, SessionScope } from "./scopes.js";
+import {
+  isEffectiveReadOnly,
+  type McpAuthSession,
+  type SessionScope,
+} from "./scopes.js";
 
 export interface ToolDeps {
   config: ResolvedConfig;
@@ -36,7 +42,23 @@ export interface ToolDeps {
   approval: ApprovalStore;
   store: EventStore;
   resolveScope?: (session?: McpAuthSession) => Pick<SessionScope, "service" | "approval">;
+  requireUserScope?: (session?: McpAuthSession) => Pick<SessionScope, "service" | "approval">;
 }
+
+const ASSET_ITEMTYPES = [
+  "Computer",
+  "Monitor",
+  "NetworkEquipment",
+  "Printer",
+  "Phone",
+  "Peripheral",
+  "Software",
+  "Rack",
+  "Enclosure",
+  "PDU",
+  "Cluster",
+  "Appliance",
+] as const;
 
 function jsonText(data: unknown): string {
   return JSON.stringify(data, null, 2);
@@ -124,25 +146,69 @@ async function makeAssignmentLabeler(
   };
 }
 
-function assertWritable(cfg: ResolvedConfig): void {
+function assertWritable(cfg: ResolvedConfig, session?: McpAuthSession): void {
   if (cfg.writes.readOnly) {
     throw new GlpiError(
       "READ_ONLY",
       "Serveur GLPIA configuré en lecture seule (GLPI_READONLY=true). Passez GLPI_READONLY=false pour activer les écritures.",
+      403,
+    );
+  }
+  if (session?.readOnly) {
+    throw new GlpiError(
+      "READ_ONLY",
+      "Session MCP verrouillée en lecture seule par le frontend (X-GLPI-Readonly / ?readonly=true). Aucune écriture n'est autorisée.",
+      403,
     );
   }
 }
 
+function roleToTicketUserType(role?: "assignee" | "requester" | "observer"): TicketUserType | undefined {
+  if (!role) return undefined;
+  if (role === "requester") return TicketUserType.REQUESTER;
+  if (role === "observer") return TicketUserType.OBSERVER;
+  return TicketUserType.ASSIGNEE;
+}
+
+function planResponse(
+  staged: { id: string; summary: string; detail: string },
+  pendingTtlSec: number,
+): string {
+  return jsonText({
+    status: "pending_confirmation",
+    pending_id: staged.id,
+    summary: staged.summary,
+    detail: staged.detail,
+    expires_in_sec: pendingTtlSec,
+    next_step:
+      "Présentez ce récapitulatif à l'utilisateur, puis appelez glpi_confirm_action(pending_id) après son accord.",
+  });
+}
+
 /**
- * Enregistre l'ensemble des outils MCP GLPIA sur le serveur FastMCP,
- * en respectant les filtres configurables (`MCP_ENABLED_TOOL_GROUPS`,
+ * Enregistre l'ensemble des outils MCP GLPIA (100 % des capacités de `@pablo/glpi-api`)
+ * sur le serveur FastMCP, en respectant les filtres configurables (`MCP_ENABLED_TOOL_GROUPS`,
  * `MCP_DISABLED_TOOLS`, `GLPI_HIDE_WRITE_TOOLS_IN_READONLY`).
  * Retourne la liste des noms d'outils effectivement enregistrés.
  */
 export function registerTools(server: FastMCP<McpAuthSession>, deps: ToolDeps): string[] {
-  const { config, service: defaultService, approval: defaultApproval, store, resolveScope } = deps;
-  const scopeOf = (ctx?: { session?: McpAuthSession }): Pick<SessionScope, "service" | "approval"> =>
+  const {
+    config,
+    service: defaultService,
+    approval: defaultApproval,
+    store,
+    resolveScope,
+    requireUserScope,
+  } = deps;
+
+  const optionalScopeOf = (ctx?: { session?: McpAuthSession }): Pick<SessionScope, "service" | "approval"> =>
     resolveScope ? resolveScope(ctx?.session) : { service: defaultService, approval: defaultApproval };
+
+  const userScopeOf = (ctx?: { session?: McpAuthSession }): Pick<SessionScope, "service" | "approval"> => {
+    if (requireUserScope) return requireUserScope(ctx?.session);
+    if (resolveScope) return resolveScope(ctx?.session);
+    return { service: defaultService, approval: defaultApproval };
+  };
 
   const enabledGroups = new Set<ToolGroup>(config.mcp.enabledToolGroups);
   const disabledTools = new Set<string>(config.mcp.disabledTools.map((t) => t.toLowerCase()));
@@ -188,20 +254,31 @@ export function registerTools(server: FastMCP<McpAuthSession>, deps: ToolDeps): 
   const maxLimit = config.service.maxLimit;
   const defaultLimit = config.service.defaultLimit;
 
-  // ===================== LECTURE — DIAGNOSTIC =====================
+  // ===================== LECTURE — DIAGNOSTIC & IDENTITÉ =====================
 
   addTool("read", {
     name: "glpi_get_instance_info",
     description:
-      "Identifie l'instance GLPI connectée (URL, version, utilisateur/profil actif, compteurs) ainsi que la configuration active du serveur MCP (sans aucun secret).",
+      "Identifie l'instance GLPI connectée (URL, version, utilisateur/profil actif, compteurs, mode lecture seule effectif) ainsi que la configuration active du serveur MCP (sans aucun secret). Fonctionne même avant saisie d'un user_token.",
     parameters: z.object({}),
     execute: async (_args, ctx) => {
-      const info = await scopeOf(ctx).service.getInstanceInfo();
+      const info = await optionalScopeOf(ctx).service.getInstanceInfo();
       return jsonText({
         ...info,
+        effective_read_only: isEffectiveReadOnly(config, ctx.session),
+        session_read_only_override: Boolean(ctx.session?.readOnly),
+        user_token_present: Boolean(ctx.session?.glpiUserToken),
         mcp_config: publicConfigView(config),
       });
     },
+  });
+
+  addTool("read", {
+    name: "glpi_whoami",
+    description:
+      "Retourne l'identité de l'utilisateur GLPI authentifié par le user_token courant (user_id, login, nom complet, profil actif, profils disponibles, entités actives et accessibles).",
+    parameters: z.object({}),
+    execute: async (_args, ctx) => jsonText(await userScopeOf(ctx).service.whoami()),
   });
 
   // ===================== LECTURE — TICKETS =====================
@@ -209,9 +286,13 @@ export function registerTools(server: FastMCP<McpAuthSession>, deps: ToolDeps): 
   addTool("read", {
     name: "glpi_search_tickets",
     description:
-      "Recherche des tickets GLPI et renvoie une liste normalisée avec champs nommés et libellés humains (status, type, priority, urgency, impact, category, entity, requesters, assignees, assigned_groups). Supporte les filtres multiples (statuts/types par code ou nom), dates, entité, catégorie et critères avancés.",
+      "Recherche des tickets GLPI et renvoie une liste normalisée avec champs nommés et libellés humains. Supporte le raccourci multi-utilisateur `mine` (requester/assignee/observer), les filtres multiples (statuts/types par code ou nom), dates, entité, catégorie et critères avancés.",
     parameters: z.object({
       query: z.string().optional().describe("Texte recherché dans le titre du ticket"),
+      mine: z
+        .enum(["requester", "assignee", "observer"])
+        .optional()
+        .describe("Filtre automatiquement sur les tickets de l'utilisateur courant selon son rôle"),
       statuses: z
         .array(z.union([z.number().int().min(1).max(6), z.string()]))
         .optional()
@@ -235,6 +316,7 @@ export function registerTools(server: FastMCP<McpAuthSession>, deps: ToolDeps): 
       assigned_to_user_id: z.number().int().positive().optional().describe("ID du technicien assigné"),
       assigned_to_group_id: z.number().int().positive().optional().describe("ID du groupe assigné"),
       requester_user_id: z.number().int().positive().optional().describe("ID du demandeur"),
+      observer_user_id: z.number().int().positive().optional().describe("ID de l'observateur"),
       category_id: z.number().int().positive().optional().describe("ID de catégorie ITIL (inclut les sous-catégories)"),
       entity_id: z.number().int().min(0).optional().describe("ID d'entité GLPI (0 = Entité racine, inclut les sous-entités)"),
       date_from: z.string().optional().describe("Date d'ouverture minimale (ISO ou YYYY-MM-DD HH:MM:SS)"),
@@ -255,11 +337,12 @@ export function registerTools(server: FastMCP<McpAuthSession>, deps: ToolDeps): 
           }),
         )
         .optional()
-        .describe("Critères de recherche GLPI avancés complémentaires"),
+        .describe("Critères de recherche GLPI avancés complémentaires (voir glpi_get_search_fields)"),
     }),
     execute: async (a, ctx) => {
-      const tickets = await scopeOf(ctx).service.searchTickets({
+      const tickets = await userScopeOf(ctx).service.searchTickets({
         query: a.query,
+        mine: a.mine,
         statuses: a.statuses,
         types: a.types,
         priorities: a.priorities,
@@ -268,6 +351,7 @@ export function registerTools(server: FastMCP<McpAuthSession>, deps: ToolDeps): 
         assignedToUserId: a.assigned_to_user_id,
         assignedToGroupId: a.assigned_to_group_id,
         requesterUserId: a.requester_user_id,
+        observerUserId: a.observer_user_id,
         categoryId: a.category_id,
         entityId: a.entity_id,
         dateFrom: a.date_from,
@@ -287,7 +371,7 @@ export function registerTools(server: FastMCP<McpAuthSession>, deps: ToolDeps): 
     description:
       "Récupère la fiche complète et normalisée d'un ticket GLPI : titre, description en texte clair, statut/type/priorité/urgence/impact avec libellés, catégorie, entité, lieu, demandeurs, techniciens, observateurs, groupes et dates clés.",
     parameters: z.object({ ticket_id: z.number().int().positive() }),
-    execute: async ({ ticket_id }, ctx) => jsonText(await scopeOf(ctx).service.getTicket(ticket_id)),
+    execute: async ({ ticket_id }, ctx) => jsonText(await userScopeOf(ctx).service.getTicket(ticket_id)),
   });
 
   addTool("read", {
@@ -296,7 +380,7 @@ export function registerTools(server: FastMCP<McpAuthSession>, deps: ToolDeps): 
       "Retourne la timeline chronologique unifiée d'un ticket (suivis publics et privés, tâches, solutions, documents et validations) avec auteurs résolus et texte lisible.",
     parameters: z.object({ ticket_id: z.number().int().positive() }),
     execute: async ({ ticket_id }, ctx) => {
-      const items = await scopeOf(ctx).service.getTimeline(ticket_id);
+      const items = await userScopeOf(ctx).service.getTimeline(ticket_id);
       return jsonText({ ticket_id, count: items.length, timeline: items });
     },
   });
@@ -306,7 +390,7 @@ export function registerTools(server: FastMCP<McpAuthSession>, deps: ToolDeps): 
     description: "Liste les suivis et notes privées d'un ticket GLPI avec auteurs, visibilité et texte nettoyé.",
     parameters: z.object({ ticket_id: z.number().int().positive() }),
     execute: async ({ ticket_id }, ctx) => {
-      const followups = await scopeOf(ctx).service.getFollowups(ticket_id);
+      const followups = await userScopeOf(ctx).service.getFollowups(ticket_id);
       return jsonText({ ticket_id, count: followups.length, followups });
     },
   });
@@ -316,7 +400,7 @@ export function registerTools(server: FastMCP<McpAuthSession>, deps: ToolDeps): 
     description: "Liste les tâches d'un ticket GLPI (état lisible, technicien/groupe assigné, durée, dates et contenu).",
     parameters: z.object({ ticket_id: z.number().int().positive() }),
     execute: async ({ ticket_id }, ctx) => {
-      const tasks = await scopeOf(ctx).service.getTasks(ticket_id);
+      const tasks = await userScopeOf(ctx).service.getTasks(ticket_id);
       return jsonText({ ticket_id, count: tasks.length, tasks });
     },
   });
@@ -326,7 +410,7 @@ export function registerTools(server: FastMCP<McpAuthSession>, deps: ToolDeps): 
     description: "Liste les solutions proposées/approuvées d'un ticket GLPI (auteur, approbateur, statut d'approbation et contenu).",
     parameters: z.object({ ticket_id: z.number().int().positive() }),
     execute: async ({ ticket_id }, ctx) => {
-      const solutions = await scopeOf(ctx).service.getSolutions(ticket_id);
+      const solutions = await userScopeOf(ctx).service.getSolutions(ticket_id);
       return jsonText({ ticket_id, count: solutions.length, solutions });
     },
   });
@@ -336,7 +420,7 @@ export function registerTools(server: FastMCP<McpAuthSession>, deps: ToolDeps): 
     description: "Liste les documents et pièces jointes liés à un ticket GLPI (nom, fichier, type MIME, date, auteur).",
     parameters: z.object({ ticket_id: z.number().int().positive() }),
     execute: async ({ ticket_id }, ctx) => {
-      const documents = await scopeOf(ctx).service.getDocuments(ticket_id);
+      const documents = await userScopeOf(ctx).service.getDocuments(ticket_id);
       return jsonText({ ticket_id, count: documents.length, documents });
     },
   });
@@ -346,7 +430,7 @@ export function registerTools(server: FastMCP<McpAuthSession>, deps: ToolDeps): 
     description: "Liste les demandes d'approbation / validation d'un ticket GLPI (demandeur, valideur, statut et commentaires).",
     parameters: z.object({ ticket_id: z.number().int().positive() }),
     execute: async ({ ticket_id }, ctx) => {
-      const validations = await scopeOf(ctx).service.getValidations(ticket_id);
+      const validations = await userScopeOf(ctx).service.getValidations(ticket_id);
       return jsonText({ ticket_id, count: validations.length, validations });
     },
   });
@@ -357,9 +441,147 @@ export function registerTools(server: FastMCP<McpAuthSession>, deps: ToolDeps): 
       "Historique d'audit d'un ticket GLPI avec action décodée (Création, Modification de champ...), nom de champ résolu et valeurs avant/après annotées.",
     parameters: z.object({ ticket_id: z.number().int().positive() }),
     execute: async ({ ticket_id }, ctx) => {
-      const history = await scopeOf(ctx).service.getHistory(ticket_id);
+      const history = await userScopeOf(ctx).service.getHistory(ticket_id);
       return jsonText({ ticket_id, count: history.length, history });
     },
+  });
+
+  addTool("read", {
+    name: "glpi_get_ticket_linked_items",
+    description:
+      "Liste les matériels et actifs GLPI associés à un ticket (Item_Ticket : ordinateurs, imprimantes, écrans, équipements réseau...) avec nom, numéro de série et numéro d'inventaire.",
+    parameters: z.object({ ticket_id: z.number().int().positive() }),
+    execute: async ({ ticket_id }, ctx) => {
+      const items = await userScopeOf(ctx).service.getTicketLinkedItems(ticket_id);
+      return jsonText({ ticket_id, count: items.length, items });
+    },
+  });
+
+  addTool("read", {
+    name: "glpi_get_ticket_links",
+    description:
+      "Liste les tickets liés à un ticket GLPI (Ticket_Ticket : Lié à, Doublon de, Fils de, Parent de) avec le titre et le statut du ticket cible.",
+    parameters: z.object({ ticket_id: z.number().int().positive() }),
+    execute: async ({ ticket_id }, ctx) => {
+      const links = await userScopeOf(ctx).service.getTicketLinks(ticket_id);
+      return jsonText({ ticket_id, count: links.length, links });
+    },
+  });
+
+  // ===================== LECTURE — BASE DE CONNAISSANCES, PROBLÈMES & CHANGEMENTS =====================
+
+  addTool("read", {
+    name: "glpi_search_knowbase",
+    description:
+      "Recherche dans la base de connaissances GLPI (KnowbaseItem) par sujet ou contenu, avec option FAQ uniquement.",
+    parameters: z.object({
+      query: z.string().optional().describe("Texte recherché dans le sujet ou le contenu de l'article"),
+      faq_only: z.boolean().default(false).describe("Restreindre aux articles marqués FAQ"),
+      limit: z.number().int().min(1).max(maxLimit).default(defaultLimit),
+    }),
+    execute: async ({ query, faq_only, limit }, ctx) => {
+      const articles = await userScopeOf(ctx).service.searchKnowbase({
+        query,
+        faqOnly: faq_only,
+        limit,
+      });
+      return jsonText({ count: articles.length, articles });
+    },
+  });
+
+  addTool("read", {
+    name: "glpi_get_knowbase_item",
+    description:
+      "Récupère un article complet de la base de connaissances GLPI (sujet, réponse nettoyée sans HTML, FAQ, vues, auteur).",
+    parameters: z.object({ knowbase_item_id: z.number().int().positive() }),
+    execute: async ({ knowbase_item_id }, ctx) =>
+      jsonText(await userScopeOf(ctx).service.getKnowbaseItem(knowbase_item_id)),
+  });
+
+  addTool("read", {
+    name: "glpi_search_problems",
+    description:
+      "Recherche des Problèmes ITIL GLPI (Problem) par titre, statut, priorité, urgence, impact, entité ou plage de dates.",
+    parameters: z.object({
+      query: z.string().optional().describe("Texte recherché dans le titre du problème"),
+      statuses: z.array(z.union([z.number().int().min(1).max(8), z.string()])).optional(),
+      priorities: z.array(z.number().int().min(1).max(6)).optional(),
+      urgencies: z.array(z.number().int().min(1).max(6)).optional(),
+      impacts: z.array(z.number().int().min(1).max(6)).optional(),
+      entity_id: z.number().int().min(0).optional(),
+      date_from: z.string().optional(),
+      date_to: z.string().optional(),
+      sort: z.string().optional(),
+      order: z.enum(["ASC", "DESC"]).default("DESC"),
+      limit: z.number().int().min(1).max(maxLimit).default(defaultLimit),
+    }),
+    execute: async (a, ctx) => {
+      const problems = await userScopeOf(ctx).service.searchProblems({
+        query: a.query,
+        statuses: a.statuses,
+        priorities: a.priorities,
+        urgencies: a.urgencies,
+        impacts: a.impacts,
+        entityId: a.entity_id,
+        dateFrom: a.date_from,
+        dateTo: a.date_to,
+        sort: a.sort,
+        order: a.order,
+        limit: a.limit,
+      });
+      return jsonText({ count: problems.length, problems });
+    },
+  });
+
+  addTool("read", {
+    name: "glpi_get_problem",
+    description:
+      "Fiche complète d'un Problème ITIL GLPI (description, impacts, causes, symptômes, statut, priorité, entité, catégorie).",
+    parameters: z.object({ problem_id: z.number().int().positive() }),
+    execute: async ({ problem_id }, ctx) => jsonText(await userScopeOf(ctx).service.getProblem(problem_id)),
+  });
+
+  addTool("read", {
+    name: "glpi_search_changes",
+    description:
+      "Recherche des Changements ITIL GLPI (Change) par titre, statut, priorité, urgence, impact, entité ou plage de dates.",
+    parameters: z.object({
+      query: z.string().optional().describe("Texte recherché dans le titre du changement"),
+      statuses: z.array(z.union([z.number().int().min(1).max(14), z.string()])).optional(),
+      priorities: z.array(z.number().int().min(1).max(6)).optional(),
+      urgencies: z.array(z.number().int().min(1).max(6)).optional(),
+      impacts: z.array(z.number().int().min(1).max(6)).optional(),
+      entity_id: z.number().int().min(0).optional(),
+      date_from: z.string().optional(),
+      date_to: z.string().optional(),
+      sort: z.string().optional(),
+      order: z.enum(["ASC", "DESC"]).default("DESC"),
+      limit: z.number().int().min(1).max(maxLimit).default(defaultLimit),
+    }),
+    execute: async (a, ctx) => {
+      const changes = await userScopeOf(ctx).service.searchChanges({
+        query: a.query,
+        statuses: a.statuses,
+        priorities: a.priorities,
+        urgencies: a.urgencies,
+        impacts: a.impacts,
+        entityId: a.entity_id,
+        dateFrom: a.date_from,
+        dateTo: a.date_to,
+        sort: a.sort,
+        order: a.order,
+        limit: a.limit,
+      });
+      return jsonText({ count: changes.length, changes });
+    },
+  });
+
+  addTool("read", {
+    name: "glpi_get_change",
+    description:
+      "Fiche complète d'un Changement ITIL GLPI (description, plan de déploiement, plan de retour arrière, impacts, validation, statut).",
+    parameters: z.object({ change_id: z.number().int().positive() }),
+    execute: async ({ change_id }, ctx) => jsonText(await userScopeOf(ctx).service.getChange(change_id)),
   });
 
   // ===================== LECTURE — RÉFÉRENTIELS & PARC =====================
@@ -372,7 +594,7 @@ export function registerTools(server: FastMCP<McpAuthSession>, deps: ToolDeps): 
       limit: z.number().int().min(1).max(maxLimit).default(defaultLimit),
     }),
     execute: async ({ query, limit }, ctx) => {
-      const users = await scopeOf(ctx).service.searchUsers(query, limit);
+      const users = await userScopeOf(ctx).service.searchUsers(query, limit);
       return jsonText({ count: users.length, users });
     },
   });
@@ -382,7 +604,7 @@ export function registerTools(server: FastMCP<McpAuthSession>, deps: ToolDeps): 
     description:
       "Fiche utilisateur GLPI normalisée : identité, emails, téléphones, mode d'authentification lisible, annuaire LDAP, profil/entité/lieu par défaut.",
     parameters: z.object({ user_id: z.number().int().positive() }),
-    execute: async ({ user_id }, ctx) => jsonText(await scopeOf(ctx).service.getUser(user_id)),
+    execute: async ({ user_id }, ctx) => jsonText(await userScopeOf(ctx).service.getUser(user_id)),
   });
 
   addTool("read", {
@@ -393,7 +615,7 @@ export function registerTools(server: FastMCP<McpAuthSession>, deps: ToolDeps): 
       limit: z.number().int().min(1).max(maxLimit).default(defaultLimit),
     }),
     execute: async ({ query, limit }, ctx) => {
-      const groups = await scopeOf(ctx).service.searchGroups(query, limit);
+      const groups = await userScopeOf(ctx).service.searchGroups(query, limit);
       return jsonText({ count: groups.length, groups });
     },
   });
@@ -402,7 +624,7 @@ export function registerTools(server: FastMCP<McpAuthSession>, deps: ToolDeps): 
     name: "glpi_get_group",
     description: "Fiche détaillée d'un groupe GLPI (nom complet, entité, groupe parent, rôles demandeur/assigné/observateur/superviseur).",
     parameters: z.object({ group_id: z.number().int().positive() }),
-    execute: async ({ group_id }, ctx) => jsonText(await scopeOf(ctx).service.getGroup(group_id)),
+    execute: async ({ group_id }, ctx) => jsonText(await userScopeOf(ctx).service.getGroup(group_id)),
   });
 
   addTool("read", {
@@ -413,7 +635,7 @@ export function registerTools(server: FastMCP<McpAuthSession>, deps: ToolDeps): 
       limit: z.number().int().min(1).max(maxLimit).default(defaultLimit),
     }),
     execute: async ({ query, limit }, ctx) => {
-      const entities = await scopeOf(ctx).service.searchEntities(query, limit);
+      const entities = await userScopeOf(ctx).service.searchEntities(query, limit);
       return jsonText({ count: entities.length, entities });
     },
   });
@@ -426,33 +648,95 @@ export function registerTools(server: FastMCP<McpAuthSession>, deps: ToolDeps): 
       limit: z.number().int().min(1).max(maxLimit).default(defaultLimit),
     }),
     execute: async ({ query, limit }, ctx) => {
-      const categories = await scopeOf(ctx).service.searchCategories(query, limit);
+      const categories = await userScopeOf(ctx).service.searchCategories(query, limit);
       return jsonText({ count: categories.length, categories });
+    },
+  });
+
+  addTool("read", {
+    name: "glpi_search_locations",
+    description: "Recherche des lieux / sites GLPI (nom complet, bâtiment, pièce, ville, code postal, entité).",
+    parameters: z.object({
+      query: z.string().optional(),
+      limit: z.number().int().min(1).max(maxLimit).default(defaultLimit),
+    }),
+    execute: async ({ query, limit }, ctx) => {
+      const locations = await userScopeOf(ctx).service.searchLocations(query, limit);
+      return jsonText({ count: locations.length, locations });
+    },
+  });
+
+  addTool("read", {
+    name: "glpi_search_suppliers",
+    description: "Recherche des fournisseurs / prestataires GLPI (nom, type de tiers, email, téléphone, site web, ville).",
+    parameters: z.object({
+      query: z.string().optional(),
+      limit: z.number().int().min(1).max(maxLimit).default(defaultLimit),
+    }),
+    execute: async ({ query, limit }, ctx) => {
+      const suppliers = await userScopeOf(ctx).service.searchSuppliers(query, limit);
+      return jsonText({ count: suppliers.length, suppliers });
+    },
+  });
+
+  addTool("read", {
+    name: "glpi_search_contracts",
+    description: "Recherche des contrats / garanties GLPI (nom, numéro, type, date de début, durée en mois, entité).",
+    parameters: z.object({
+      query: z.string().optional(),
+      limit: z.number().int().min(1).max(maxLimit).default(defaultLimit),
+    }),
+    execute: async ({ query, limit }, ctx) => {
+      const contracts = await userScopeOf(ctx).service.searchContracts(query, limit);
+      return jsonText({ count: contracts.length, contracts });
     },
   });
 
   addTool("read", {
     name: "glpi_search_assets",
     description:
-      "Recherche du matériel dans le parc GLPI (Computer, Monitor, NetworkEquipment, Printer, Phone, Peripheral, Software) par nom, numéro de série ou numéro d'inventaire.",
+      "Recherche du matériel dans le parc GLPI (Computer, Monitor, NetworkEquipment, Printer, Phone, Peripheral, Software, Rack, Enclosure, PDU, Cluster, Appliance) par nom, numéro de série ou numéro d'inventaire.",
     parameters: z.object({
-      itemtype: z
-        .enum(["Computer", "Monitor", "NetworkEquipment", "Printer", "Phone", "Peripheral", "Software"])
-        .default("Computer"),
+      itemtype: z.enum(ASSET_ITEMTYPES).default("Computer"),
       query: z.string().optional().describe("Nom, numéro de série ou numéro d'inventaire"),
       limit: z.number().int().min(1).max(maxLimit).default(defaultLimit),
     }),
     execute: async ({ itemtype, query, limit }, ctx) => {
-      const assets = await scopeOf(ctx).service.searchAssets(itemtype, query, limit);
+      const assets = await userScopeOf(ctx).service.searchAssets(itemtype, query, limit);
       return jsonText({ itemtype, count: assets.length, assets });
     },
   });
 
   addTool("read", {
+    name: "glpi_get_asset",
+    description:
+      "Fiche détaillée normalisée pour tout type d'actif du parc GLPI (Computer, Monitor, NetworkEquipment, Printer, Phone, Peripheral, Software, Rack, Enclosure, PDU, Cluster, Appliance) avec statut, type, fabricant, modèle, utilisateur, technicien, groupes, lieu et entité.",
+    parameters: z.object({
+      itemtype: z.enum(ASSET_ITEMTYPES),
+      asset_id: z.number().int().positive(),
+    }),
+    execute: async ({ itemtype, asset_id }, ctx) =>
+      jsonText(await userScopeOf(ctx).service.getAsset(itemtype, asset_id)),
+  });
+
+  addTool("read", {
     name: "glpi_get_computer",
-    description: "Fiche détaillée d'un poste informatique (Computer) avec statut, type, fabricant, modèle, utilisateur, lieu, entité et réseau résolus.",
+    description: "Fiche détaillée d'un poste informatique (Computer) avec statut, type, fabricant, modèle, utilisateur, lieu, entité, réseau et dates d'inventaire résolus.",
     parameters: z.object({ computer_id: z.number().int().positive() }),
-    execute: async ({ computer_id }, ctx) => jsonText(await scopeOf(ctx).service.getComputer(computer_id)),
+    execute: async ({ computer_id }, ctx) => jsonText(await userScopeOf(ctx).service.getComputer(computer_id)),
+  });
+
+  addTool("read", {
+    name: "glpi_get_computer_software",
+    description: "Liste les logiciels et versions installés sur un poste informatique GLPI (Item_SoftwareVersion).",
+    parameters: z.object({
+      computer_id: z.number().int().positive(),
+      limit: z.number().int().min(1).max(maxLimit).default(defaultLimit),
+    }),
+    execute: async ({ computer_id, limit }, ctx) => {
+      const software = await userScopeOf(ctx).service.getComputerSoftware(computer_id, limit);
+      return jsonText({ computer_id, count: software.length, software });
+    },
   });
 
   addTool("read", {
@@ -462,7 +746,7 @@ export function registerTools(server: FastMCP<McpAuthSession>, deps: ToolDeps): 
     parameters: z.object({
       query: z.string().min(1).describe("Numéro de série, numéro d'inventaire ou nom du poste"),
     }),
-    execute: async ({ query }, ctx) => jsonText(await scopeOf(ctx).service.getAssetInfo(query)),
+    execute: async ({ query }, ctx) => jsonText(await userScopeOf(ctx).service.getAssetInfo(query)),
   });
 
   addTool("read", {
@@ -474,7 +758,22 @@ export function registerTools(server: FastMCP<McpAuthSession>, deps: ToolDeps): 
       include_devices: z.boolean().default(true).describe("Inclure les consommables attribués aux postes de l'utilisateur"),
     }),
     execute: async ({ user_id, include_devices }, ctx) =>
-      jsonText(await scopeOf(ctx).service.getUserConsumables(user_id, { includeDevices: include_devices })),
+      jsonText(await userScopeOf(ctx).service.getUserConsumables(user_id, { includeDevices: include_devices })),
+  });
+
+  addTool("read", {
+    name: "glpi_get_search_fields",
+    description:
+      "Liste les champs de recherche disponibles (id, nom, field, uid, datatype) sur n'importe quel itemtype GLPI (ex. Ticket, Computer, User, Problem, Change, KnowbaseItem, Contract) afin de construire des critères avancés.",
+    parameters: z.object({
+      itemtype: z.string().min(1).describe("Type d'objet GLPI (ex. Ticket, Computer, User, Problem, Change)"),
+      query: z.string().optional().describe("Filtre optionnel sur le nom ou le champ"),
+      limit: z.number().int().min(1).max(maxLimit).default(50),
+    }),
+    execute: async ({ itemtype, query, limit }, ctx) => {
+      const fields = await userScopeOf(ctx).service.getSearchOptions(itemtype, query, limit);
+      return jsonText({ itemtype, count: fields.length, fields });
+    },
   });
 
   // ===================== ÉVÉNEMENTS =====================
@@ -483,7 +782,7 @@ export function registerTools(server: FastMCP<McpAuthSession>, deps: ToolDeps): 
     name: "glpi_events_pending",
     readOnly: true,
     description:
-      "Liste les événements GLPI (tickets modifiés, nouveaux suivis, solutions) collectés en arrière-plan et non encore consommés.",
+      "Liste les événements GLPI enregistrés en attente de consommation.",
     parameters: z.object({
       agent: z.string().optional().describe("Filtrer sur une file d'agent spécifique"),
       limit: z.number().int().min(1).max(200).default(50),
@@ -506,10 +805,10 @@ export function registerTools(server: FastMCP<McpAuthSession>, deps: ToolDeps): 
   addTool("approval", {
     name: "glpi_pending_actions",
     readOnly: true,
-    description: "Liste les actions d'écriture GLPI préparées et en attente de confirmation humaine.",
+    description: "Liste les actions d'écriture GLPI préparées et en attente de confirmation humaine pour la session courante.",
     parameters: z.object({}),
     execute: async (_args, ctx) => {
-      const pending = scopeOf(ctx).approval.list();
+      const pending = optionalScopeOf(ctx).approval.list();
       return jsonText({ count: pending.length, pending });
     },
   });
@@ -519,7 +818,7 @@ export function registerTools(server: FastMCP<McpAuthSession>, deps: ToolDeps): 
     description: "Annule une action d'écriture en attente (sans aucun appel vers GLPI).",
     parameters: z.object({ pending_id: z.string().uuid() }),
     execute: async ({ pending_id }, ctx) =>
-      jsonText({ cancelled: scopeOf(ctx).approval.cancel(pending_id), pending_id }),
+      jsonText({ cancelled: optionalScopeOf(ctx).approval.cancel(pending_id), pending_id }),
   });
 
   addTool("approval", {
@@ -528,8 +827,8 @@ export function registerTools(server: FastMCP<McpAuthSession>, deps: ToolDeps): 
       "Exécute réellement une action d'écriture préparée par un outil *_plan. À N'APPELER QU'APRÈS confirmation explicite de l'utilisateur sur le récapitulatif.",
     parameters: z.object({ pending_id: z.string().uuid() }),
     execute: async ({ pending_id }, ctx) => {
-      assertWritable(config);
-      const res = await scopeOf(ctx).approval.confirm(pending_id);
+      assertWritable(config, ctx.session);
+      const res = await userScopeOf(ctx).approval.confirm(pending_id);
       return jsonText({ executed: true, action: res.action, glpi_result: res.result });
     },
   });
@@ -554,8 +853,8 @@ export function registerTools(server: FastMCP<McpAuthSession>, deps: ToolDeps): 
       entities_id: z.number().int().min(0).optional().describe("ID de l'entité GLPI"),
     }),
     execute: async (a, ctx) => {
-      assertWritable(config);
-      const { service, approval } = scopeOf(ctx);
+      assertWritable(config, ctx.session);
+      const { service, approval } = userScopeOf(ctx);
       const typeCode = parseTypeValue(a.type) ?? 1;
       const fields: Record<string, unknown> = {
         name: a.name,
@@ -598,21 +897,13 @@ export function registerTools(server: FastMCP<McpAuthSession>, deps: ToolDeps): 
           : []),
         { field: "Description", from: "", to: a.content.slice(0, 200) },
       ];
-      const detail = formatLines(lines);
       const staged = approval.stage({
         kind: "ticket.create",
         summary: `Créer le ticket « ${a.name} »`,
-        detail,
+        detail: formatLines(lines),
         execute: () => service.createTicket(fields),
       });
-      return jsonText({
-        status: "pending_confirmation",
-        pending_id: staged.id,
-        summary: staged.summary,
-        detail: staged.detail,
-        expires_in_sec: config.writes.pendingTtlSec,
-        next_step: "Présentez ce récapitulatif à l'utilisateur, puis appelez glpi_confirm_action(pending_id) après son accord.",
-      });
+      return planResponse(staged, config.writes.pendingTtlSec);
     },
   });
 
@@ -632,8 +923,8 @@ export function registerTools(server: FastMCP<McpAuthSession>, deps: ToolDeps): 
       itilcategories_id: z.number().int().positive().optional().describe("Nouvelle catégorie ITIL"),
     }),
     execute: async (a, ctx) => {
-      assertWritable(config);
-      const { service, approval } = scopeOf(ctx);
+      assertWritable(config, ctx.session);
+      const { service, approval } = userScopeOf(ctx);
       const updates: Record<string, unknown> = {};
       if (a.status !== undefined) {
         const parsed = parseStatusValue(a.status);
@@ -659,21 +950,13 @@ export function registerTools(server: FastMCP<McpAuthSession>, deps: ToolDeps): 
       const current = await service.getTicket(a.ticket_id);
       const labeler = await makeValueLabeler(service, updates);
       const { lines, summary } = await describeTicketChange(service, current, updates, labeler);
-      const detail = formatLines(lines);
       const staged = approval.stage({
         kind: "ticket.update",
         summary,
-        detail,
+        detail: formatLines(lines),
         execute: () => service.updateTicket(a.ticket_id, updates),
       });
-      return jsonText({
-        status: "pending_confirmation",
-        pending_id: staged.id,
-        summary: staged.summary,
-        detail: staged.detail,
-        expires_in_sec: config.writes.pendingTtlSec,
-        next_step: "Présentez ce récapitulatif à l'utilisateur, puis appelez glpi_confirm_action(pending_id) après son accord.",
-      });
+      return planResponse(staged, config.writes.pendingTtlSec);
     },
   });
 
@@ -687,25 +970,49 @@ export function registerTools(server: FastMCP<McpAuthSession>, deps: ToolDeps): 
       is_private: z.boolean().optional().describe("Note interne invisible du demandeur si true"),
     }),
     execute: async ({ ticket_id, content, is_private }, ctx) => {
-      assertWritable(config);
-      const { service, approval } = scopeOf(ctx);
+      assertWritable(config, ctx.session);
+      const { service, approval } = userScopeOf(ctx);
       const priv = is_private ?? config.writes.defaultFollowupPrivate;
       const current = await service.getTicket(ticket_id);
-      const detail = formatLines(describeFollowup(current, content, priv));
       const staged = approval.stage({
         kind: "ticket.followup",
         summary: `${priv ? "Ajouter une note privée" : "Ajouter un suivi"} au ticket #${ticket_id}`,
-        detail,
+        detail: formatLines(describeFollowup(current, content, priv)),
         execute: () => service.addFollowup(ticket_id, content, priv),
       });
-      return jsonText({
-        status: "pending_confirmation",
-        pending_id: staged.id,
-        summary: staged.summary,
-        detail: staged.detail,
-        expires_in_sec: config.writes.pendingTtlSec,
-        next_step: "Présentez ce récapitulatif à l'utilisateur, puis appelez glpi_confirm_action(pending_id) après son accord.",
+      return planResponse(staged, config.writes.pendingTtlSec);
+    },
+  });
+
+  addTool("write", {
+    name: "glpi_update_followup_plan",
+    description:
+      "PRÉPARE la modification d'un suivi existant (ITILFollowup : contenu et/ou visibilité privée). Aucune écriture immédiate.",
+    parameters: z.object({
+      followup_id: z.number().int().positive(),
+      content: z.string().min(1).optional(),
+      is_private: z.boolean().optional(),
+    }),
+    execute: async ({ followup_id, content, is_private }, ctx) => {
+      assertWritable(config, ctx.session);
+      if (content === undefined && is_private === undefined) {
+        throw new GlpiError("INVALID_INPUT", "Fournissez au moins content ou is_private.");
+      }
+      const { service, approval } = userScopeOf(ctx);
+      const lines = [
+        { field: "Suivi", from: "", to: `#${followup_id}` },
+        ...(is_private !== undefined
+          ? [{ field: "Visibilité", from: "", to: is_private ? "privée" : "publique" }]
+          : []),
+        ...(content !== undefined ? [{ field: "Contenu", from: "", to: `"${content.slice(0, 200)}"` }] : []),
+      ];
+      const staged = approval.stage({
+        kind: "ticket.followup.update",
+        summary: `Modifier le suivi #${followup_id}`,
+        detail: formatLines(lines),
+        execute: () => service.updateFollowup(followup_id, { content, is_private }),
       });
+      return planResponse(staged, config.writes.pendingTtlSec);
     },
   });
 
@@ -730,8 +1037,8 @@ export function registerTools(server: FastMCP<McpAuthSession>, deps: ToolDeps): 
       taskcategories_id: z.number().int().positive().optional().describe("ID de catégorie de tâche"),
     }),
     execute: async (a, ctx) => {
-      assertWritable(config);
-      const { service, approval } = scopeOf(ctx);
+      assertWritable(config, ctx.session);
+      const { service, approval } = userScopeOf(ctx);
       const priv = a.is_private ?? config.writes.defaultFollowupPrivate;
       const current = await service.getTicket(a.ticket_id);
       const [techLabel, groupLabel] = await Promise.all([
@@ -749,30 +1056,75 @@ export function registerTools(server: FastMCP<McpAuthSession>, deps: ToolDeps): 
       if (a.groups_id_tech !== undefined) fields["groups_id_tech"] = a.groups_id_tech;
       if (a.taskcategories_id !== undefined) fields["taskcategories_id"] = a.taskcategories_id;
 
-      const detail = formatLines(
-        describeTask(current, {
-          content: a.content,
-          stateLabel: service.taskStateLabel(a.state),
-          isPrivate: priv,
-          actionTimeSec: a.actiontime,
-          techLabel: a.users_id_tech ? `${techLabel ?? ""} (#${a.users_id_tech})`.trim() : null,
-          groupLabel: a.groups_id_tech ? `${groupLabel ?? ""} (#${a.groups_id_tech})`.trim() : null,
-        }),
-      );
       const staged = approval.stage({
         kind: "ticket.task",
         summary: `Ajouter une tâche au ticket #${a.ticket_id}`,
-        detail,
+        detail: formatLines(
+          describeTask(current, {
+            content: a.content,
+            stateLabel: service.taskStateLabel(a.state),
+            isPrivate: priv,
+            actionTimeSec: a.actiontime,
+            techLabel: a.users_id_tech ? `${techLabel ?? ""} (#${a.users_id_tech})`.trim() : null,
+            groupLabel: a.groups_id_tech ? `${groupLabel ?? ""} (#${a.groups_id_tech})`.trim() : null,
+          }),
+        ),
         execute: () => service.addTask(a.ticket_id, fields),
       });
-      return jsonText({
-        status: "pending_confirmation",
-        pending_id: staged.id,
-        summary: staged.summary,
-        detail: staged.detail,
-        expires_in_sec: config.writes.pendingTtlSec,
-        next_step: "Présentez ce récapitulatif à l'utilisateur, puis appelez glpi_confirm_action(pending_id) après son accord.",
+      return planResponse(staged, config.writes.pendingTtlSec);
+    },
+  });
+
+  addTool("write", {
+    name: "glpi_update_task_plan",
+    description:
+      "PRÉPARE la modification d'une tâche existante (TicketTask : passer à Fait, modifier contenu, durée, visibilité ou technicien/groupe assigné). Aucune écriture immédiate.",
+    parameters: z.object({
+      task_id: z.number().int().positive(),
+      content: z.string().min(1).optional(),
+      state: z.number().int().min(0).max(2).optional().describe("0=Information, 1=À faire, 2=Fait"),
+      is_private: z.boolean().optional(),
+      actiontime: z.number().int().min(0).optional().describe("Durée en secondes"),
+      users_id_tech: z.number().int().positive().optional(),
+      groups_id_tech: z.number().int().positive().optional(),
+    }),
+    execute: async (a, ctx) => {
+      assertWritable(config, ctx.session);
+      const fields: Record<string, unknown> = {};
+      if (a.content !== undefined) fields["content"] = a.content;
+      if (a.state !== undefined) fields["state"] = a.state;
+      if (a.is_private !== undefined) fields["is_private"] = a.is_private ? 1 : 0;
+      if (a.actiontime !== undefined) fields["actiontime"] = a.actiontime;
+      if (a.users_id_tech !== undefined) fields["users_id_tech"] = a.users_id_tech;
+      if (a.groups_id_tech !== undefined) fields["groups_id_tech"] = a.groups_id_tech;
+      if (Object.keys(fields).length === 0) {
+        throw new GlpiError("INVALID_INPUT", "Aucun champ à modifier fourni pour la tâche.");
+      }
+
+      const { service, approval } = userScopeOf(ctx);
+      const labeler = await makeValueLabeler(service, fields);
+      const lines = [
+        { field: "Tâche", from: "", to: `#${a.task_id}` },
+        ...(a.state !== undefined ? [{ field: "État", from: "", to: service.taskStateLabel(a.state) }] : []),
+        ...(a.is_private !== undefined
+          ? [{ field: "Visibilité", from: "", to: a.is_private ? "privée" : "publique" }]
+          : []),
+        ...(a.actiontime !== undefined ? [{ field: "Durée", from: "", to: `${a.actiontime}s` }] : []),
+        ...(a.users_id_tech !== undefined
+          ? [{ field: "Technicien", from: "", to: labeler("users_id_tech", a.users_id_tech) ?? `#${a.users_id_tech}` }]
+          : []),
+        ...(a.groups_id_tech !== undefined
+          ? [{ field: "Groupe", from: "", to: labeler("groups_id_tech", a.groups_id_tech) ?? `#${a.groups_id_tech}` }]
+          : []),
+        ...(a.content !== undefined ? [{ field: "Contenu", from: "", to: `"${a.content.slice(0, 200)}"` }] : []),
+      ];
+      const staged = approval.stage({
+        kind: "ticket.task.update",
+        summary: `Modifier la tâche #${a.task_id}`,
+        detail: formatLines(lines),
+        execute: () => service.updateTask(a.task_id, fields),
       });
+      return planResponse(staged, config.writes.pendingTtlSec);
     },
   });
 
@@ -794,21 +1146,20 @@ export function registerTools(server: FastMCP<McpAuthSession>, deps: ToolDeps): 
       close_ticket: z.boolean().default(false).describe("Clore immédiatement le ticket (statut 6) après ajout"),
     }),
     execute: async ({ ticket_id, content, approval_status, solutiontypes_id, close_ticket }, ctx) => {
-      assertWritable(config);
-      const { service, approval } = scopeOf(ctx);
+      assertWritable(config, ctx.session);
+      const { service, approval } = userScopeOf(ctx);
       const current = await service.getTicket(ticket_id);
-      const detail = formatLines(
-        describeSolution(
-          current,
-          content,
-          { approvalStatus: approval_status, closeTicket: close_ticket },
-          service,
-        ),
-      );
       const staged = approval.stage({
         kind: "ticket.solution",
         summary: `Résoudre${close_ticket ? " et clore" : ""} le ticket #${ticket_id}`,
-        detail,
+        detail: formatLines(
+          describeSolution(
+            current,
+            content,
+            { approvalStatus: approval_status, closeTicket: close_ticket },
+            service,
+          ),
+        ),
         execute: () =>
           service.addSolution(ticket_id, content, {
             approvalStatus: approval_status as SolutionApprovalStatus,
@@ -816,14 +1167,73 @@ export function registerTools(server: FastMCP<McpAuthSession>, deps: ToolDeps): 
             closeTicket: close_ticket,
           }),
       });
-      return jsonText({
-        status: "pending_confirmation",
-        pending_id: staged.id,
-        summary: staged.summary,
-        detail: staged.detail,
-        expires_in_sec: config.writes.pendingTtlSec,
-        next_step: "Présentez ce récapitulatif à l'utilisateur, puis appelez glpi_confirm_action(pending_id) après son accord.",
+      return planResponse(staged, config.writes.pendingTtlSec);
+    },
+  });
+
+  addTool("write", {
+    name: "glpi_add_validation_plan",
+    description:
+      "PRÉPARE une demande de validation / approbation (TicketValidation) auprès d'un utilisateur GLPI sur un ticket. Aucune écriture immédiate.",
+    parameters: z.object({
+      ticket_id: z.number().int().positive(),
+      validator_user_id: z.number().int().positive().describe("ID de l'utilisateur GLPI valideur"),
+      comment: z.string().default("").describe("Commentaire de demande de validation"),
+    }),
+    execute: async ({ ticket_id, validator_user_id, comment }, ctx) => {
+      assertWritable(config, ctx.session);
+      const { service, approval } = userScopeOf(ctx);
+      const [current, validatorName] = await Promise.all([
+        service.getTicket(ticket_id),
+        service.resolver.label("User", validator_user_id),
+      ]);
+      const lines = [
+        { field: "Ticket", from: "", to: `#${current.id} — ${current.title}` },
+        { field: "Valideur", from: "", to: validatorName ? `${validatorName} (#${validator_user_id})` : `#${validator_user_id}` },
+        ...(comment ? [{ field: "Commentaire", from: "", to: `"${comment}"` }] : []),
+      ];
+      const staged = approval.stage({
+        kind: "ticket.validation.add",
+        summary: `Demander une validation sur le ticket #${ticket_id}`,
+        detail: formatLines(lines),
+        execute: () => service.addValidation(ticket_id, validator_user_id, comment),
       });
+      return planResponse(staged, config.writes.pendingTtlSec);
+    },
+  });
+
+  addTool("write", {
+    name: "glpi_update_validation_plan",
+    description:
+      "PRÉPARE la réponse à une demande de validation (TicketValidation : 3=Accordée, 4=Refusée, 2=En attente). Aucune écriture immédiate.",
+    parameters: z.object({
+      validation_id: z.number().int().positive(),
+      status: z
+        .enum(["accepted", "refused", "waiting"])
+        .describe("Décision : accepted (3), refused (4), waiting (2)"),
+      comment: z.string().default("").describe("Commentaire de décision"),
+    }),
+    execute: async ({ validation_id, status, comment }, ctx) => {
+      assertWritable(config, ctx.session);
+      const { service, approval } = userScopeOf(ctx);
+      const code =
+        status === "accepted"
+          ? ValidationStatus.ACCEPTED
+          : status === "refused"
+            ? ValidationStatus.REFUSED
+            : ValidationStatus.WAITING;
+      const lines = [
+        { field: "Validation", from: "", to: `#${validation_id}` },
+        { field: "Décision", from: "", to: service.validationStatusLabel(code) },
+        ...(comment ? [{ field: "Commentaire", from: "", to: `"${comment}"` }] : []),
+      ];
+      const staged = approval.stage({
+        kind: "ticket.validation.update",
+        summary: `Mettre à jour la validation #${validation_id} (${service.validationStatusLabel(code)})`,
+        detail: formatLines(lines),
+        execute: () => service.updateValidation(validation_id, code, comment),
+      });
+      return planResponse(staged, config.writes.pendingTtlSec);
     },
   });
 
@@ -838,20 +1248,15 @@ export function registerTools(server: FastMCP<McpAuthSession>, deps: ToolDeps): 
       role: z.enum(["assignee", "requester", "observer"]).default("assignee"),
     }),
     execute: async ({ ticket_id, users_id, groups_id, role }, ctx) => {
-      assertWritable(config);
+      assertWritable(config, ctx.session);
       if ((!users_id || users_id.length === 0) && (!groups_id || groups_id.length === 0)) {
         throw new GlpiError(
           "INVALID_INPUT",
           "Fournissez au moins un identifiant dans users_id ou groups_id.",
         );
       }
-      const { service, approval } = scopeOf(ctx);
-      const type =
-        role === "requester"
-          ? TicketUserType.REQUESTER
-          : role === "observer"
-            ? TicketUserType.OBSERVER
-            : TicketUserType.ASSIGNEE;
+      const { service, approval } = userScopeOf(ctx);
+      const type = roleToTicketUserType(role) ?? TicketUserType.ASSIGNEE;
       const current = await service.getTicket(ticket_id);
       const labeler = await makeAssignmentLabeler(service, { users_id, groups_id });
       const { lines, summary } = describeAssignment(
@@ -859,11 +1264,10 @@ export function registerTools(server: FastMCP<McpAuthSession>, deps: ToolDeps): 
         { users_id, groups_id, type },
         labeler,
       );
-      const detail = formatLines(lines);
       const staged = approval.stage({
         kind: "ticket.assign",
         summary,
-        detail,
+        detail: formatLines(lines),
         execute: async () => {
           const out: Record<string, unknown> = {};
           if (users_id?.length) out["users"] = await service.assignTicketUsers(ticket_id, users_id, type);
@@ -871,14 +1275,216 @@ export function registerTools(server: FastMCP<McpAuthSession>, deps: ToolDeps): 
           return out;
         },
       });
-      return jsonText({
-        status: "pending_confirmation",
-        pending_id: staged.id,
-        summary: staged.summary,
-        detail: staged.detail,
-        expires_in_sec: config.writes.pendingTtlSec,
-        next_step: "Présentez ce récapitulatif à l'utilisateur, puis appelez glpi_confirm_action(pending_id) après son accord.",
+      return planResponse(staged, config.writes.pendingTtlSec);
+    },
+  });
+
+  addTool("write", {
+    name: "glpi_unassign_ticket_plan",
+    description:
+      "PRÉPARE le retrait d'utilisateurs et/ou de groupes d'un ticket GLPI (rôle assignee, requester, observer ou tous si omis). Aucune écriture immédiate.",
+    destructive: true,
+    parameters: z.object({
+      ticket_id: z.number().int().positive(),
+      users_id: z.array(z.number().int().positive()).optional(),
+      groups_id: z.array(z.number().int().positive()).optional(),
+      role: z.enum(["assignee", "requester", "observer"]).optional().describe("Rôle ciblé (tous rôles si omis)"),
+    }),
+    execute: async ({ ticket_id, users_id, groups_id, role }, ctx) => {
+      assertWritable(config, ctx.session);
+      if ((!users_id || users_id.length === 0) && (!groups_id || groups_id.length === 0)) {
+        throw new GlpiError(
+          "INVALID_INPUT",
+          "Fournissez au moins un identifiant dans users_id ou groups_id.",
+        );
+      }
+      const { service, approval } = userScopeOf(ctx);
+      const type = roleToTicketUserType(role);
+      const current = await service.getTicket(ticket_id);
+      const labeler = await makeAssignmentLabeler(service, { users_id, groups_id });
+      const lines = [
+        { field: "Ticket", from: "", to: `#${current.id} — ${current.title}` },
+        { field: "Rôle", from: "", to: role ?? "Tous les rôles" },
+        ...(users_id?.length ? [{ field: "Utilisateurs retirés", from: "", to: labeler("User", users_id) }] : []),
+        ...(groups_id?.length ? [{ field: "Groupes retirés", from: "", to: labeler("Group", groups_id) }] : []),
+      ];
+      const staged = approval.stage({
+        kind: "ticket.unassign",
+        summary: `Retirer des acteurs du ticket #${ticket_id}`,
+        detail: formatLines(lines),
+        execute: async () => {
+          const out: Record<string, unknown> = {};
+          if (users_id?.length) {
+            out["users"] = await Promise.all(
+              users_id.map((uid) => service.removeTicketUser(ticket_id, uid, type)),
+            );
+          }
+          if (groups_id?.length) {
+            out["groups"] = await Promise.all(
+              groups_id.map((gid) => service.removeTicketGroup(ticket_id, gid, type)),
+            );
+          }
+          return out;
+        },
       });
+      return planResponse(staged, config.writes.pendingTtlSec);
+    },
+  });
+
+  addTool("write", {
+    name: "glpi_link_ticket_item_plan",
+    description:
+      "PRÉPARE l'association d'un matériel / actif GLPI (Computer, Printer, Monitor...) à un ticket (Item_Ticket). Aucune écriture immédiate.",
+    parameters: z.object({
+      ticket_id: z.number().int().positive(),
+      itemtype: z.enum(ASSET_ITEMTYPES),
+      items_id: z.number().int().positive().describe("ID du matériel / actif à lier"),
+    }),
+    execute: async ({ ticket_id, itemtype, items_id }, ctx) => {
+      assertWritable(config, ctx.session);
+      const { service, approval } = userScopeOf(ctx);
+      const [current, assetName] = await Promise.all([
+        service.getTicket(ticket_id),
+        service.resolver.label(itemtype, items_id),
+      ]);
+      const lines = [
+        { field: "Ticket", from: "", to: `#${current.id} — ${current.title}` },
+        { field: "Élément lié", from: "", to: `${itemtype} ${assetName ?? `#${items_id}`} (#${items_id})` },
+      ];
+      const staged = approval.stage({
+        kind: "ticket.link_item",
+        summary: `Associer ${itemtype} #${items_id} au ticket #${ticket_id}`,
+        detail: formatLines(lines),
+        execute: () => service.linkTicketItem(ticket_id, itemtype, items_id),
+      });
+      return planResponse(staged, config.writes.pendingTtlSec);
+    },
+  });
+
+  addTool("write", {
+    name: "glpi_unlink_ticket_item_plan",
+    description:
+      "PRÉPARE la suppression d'un lien matériel/ticket (Item_Ticket) à partir de son `link_id` (visible via glpi_get_ticket_linked_items). Aucune écriture immédiate.",
+    destructive: true,
+    parameters: z.object({
+      link_id: z.number().int().positive().describe("Identifiant du lien Item_Ticket (link_id)"),
+    }),
+    execute: async ({ link_id }, ctx) => {
+      assertWritable(config, ctx.session);
+      const { service, approval } = userScopeOf(ctx);
+      const staged = approval.stage({
+        kind: "ticket.unlink_item",
+        summary: `Supprimer le lien matériel Item_Ticket #${link_id}`,
+        detail: formatLines([{ field: "Lien Item_Ticket", from: `#${link_id}`, to: "Supprimé" }]),
+        execute: () => service.unlinkTicketItem(link_id),
+      });
+      return planResponse(staged, config.writes.pendingTtlSec);
+    },
+  });
+
+  addTool("write", {
+    name: "glpi_link_tickets_plan",
+    description:
+      "PRÉPARE la liaison entre deux tickets GLPI (Ticket_Ticket : link=Lié à, duplicate=Doublon de, son_of=Fils de, parent_of=Parent de). Aucune écriture immédiate.",
+    parameters: z.object({
+      ticket_id: z.number().int().positive(),
+      linked_ticket_id: z.number().int().positive(),
+      link_type: z.enum(["link", "duplicate", "son_of", "parent_of"]).default("link"),
+    }),
+    execute: async ({ ticket_id, linked_ticket_id, link_type }, ctx) => {
+      assertWritable(config, ctx.session);
+      const { service, approval } = userScopeOf(ctx);
+      const code =
+        link_type === "duplicate"
+          ? TicketLinkType.DUPLICATE
+          : link_type === "son_of"
+            ? TicketLinkType.SON_OF
+            : link_type === "parent_of"
+              ? TicketLinkType.PARENT_OF
+              : TicketLinkType.LINK;
+      const [t1, t2] = await Promise.all([
+        service.getTicket(ticket_id),
+        service.getTicket(linked_ticket_id),
+      ]);
+      const lines = [
+        { field: "Ticket source", from: "", to: `#${t1.id} — ${t1.title}` },
+        { field: "Relation", from: "", to: service.ticketLinkTypeLabel(code) },
+        { field: "Ticket cible", from: "", to: `#${t2.id} — ${t2.title}` },
+      ];
+      const staged = approval.stage({
+        kind: "ticket.link_tickets",
+        summary: `Lier le ticket #${ticket_id} (${service.ticketLinkTypeLabel(code)}) au ticket #${linked_ticket_id}`,
+        detail: formatLines(lines),
+        execute: () => service.linkTickets(ticket_id, linked_ticket_id, code),
+      });
+      return planResponse(staged, config.writes.pendingTtlSec);
+    },
+  });
+
+  addTool("write", {
+    name: "glpi_upload_ticket_document_plan",
+    description:
+      "PRÉPARE le téléversement d'une pièce jointe (contenu encodé en base64) et son association à un ticket GLPI. Aucune écriture immédiate.",
+    parameters: z.object({
+      ticket_id: z.number().int().positive(),
+      filename: z.string().min(1).describe("Nom du fichier (ex. capture.png, rapport.txt)"),
+      content_base64: z.string().min(1).describe("Contenu binaire encodé en base64"),
+      name: z.string().optional().describe("Nom d'affichage du document dans GLPI (défaut: filename)"),
+      mime_type: z.string().default("application/octet-stream").describe("Type MIME (ex. text/plain, application/pdf)"),
+    }),
+    execute: async ({ ticket_id, filename, content_base64, name, mime_type }, ctx) => {
+      assertWritable(config, ctx.session);
+      const { service, approval } = userScopeOf(ctx);
+      const current = await service.getTicket(ticket_id);
+      const approxBytes = Buffer.from(content_base64, "base64").length;
+      const lines = [
+        { field: "Ticket", from: "", to: `#${current.id} — ${current.title}` },
+        { field: "Fichier", from: "", to: filename },
+        { field: "Nom GLPI", from: "", to: name ?? filename },
+        { field: "Type MIME", from: "", to: mime_type },
+        { field: "Taille", from: "", to: `${approxBytes} octets` },
+      ];
+      const staged = approval.stage({
+        kind: "ticket.upload_document",
+        summary: `Joindre « ${filename} » au ticket #${ticket_id}`,
+        detail: formatLines(lines),
+        execute: () =>
+          service.uploadTicketDocument(ticket_id, {
+            filename,
+            contentBase64: content_base64,
+            name,
+            mimeType: mime_type,
+          }),
+      });
+      return planResponse(staged, config.writes.pendingTtlSec);
+    },
+  });
+
+  addTool("write", {
+    name: "glpi_delete_ticket_plan",
+    description:
+      "PRÉPARE la suppression d'un ticket GLPI (mise à la corbeille par défaut, ou purge définitive si purge=true). Action destructive — aucune écriture immédiate.",
+    destructive: true,
+    parameters: z.object({
+      ticket_id: z.number().int().positive(),
+      purge: z.boolean().default(false).describe("false = corbeille (défaut), true = purge définitive irréversible"),
+    }),
+    execute: async ({ ticket_id, purge }, ctx) => {
+      assertWritable(config, ctx.session);
+      const { service, approval } = userScopeOf(ctx);
+      const current = await service.getTicket(ticket_id);
+      const lines = [
+        { field: "Ticket", from: "", to: `#${current.id} — ${current.title}` },
+        { field: "Statut actuel", from: "", to: current.status.label },
+        { field: "Mode", from: "", to: purge ? "PURGE DÉFINITIVE (irréversible)" : "Mise à la corbeille" },
+      ];
+      const staged = approval.stage({
+        kind: "ticket.delete",
+        summary: `${purge ? "Purger définitivement" : "Mettre à la corbeille"} le ticket #${ticket_id}`,
+        detail: formatLines(lines),
+        execute: () => service.deleteTicket(ticket_id, purge),
+      });
+      return planResponse(staged, config.writes.pendingTtlSec);
     },
   });
 

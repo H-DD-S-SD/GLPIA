@@ -3,6 +3,8 @@ set -euo pipefail
 
 # ==============================================================================
 # GLPIA — Script d'installation et de configuration du serveur MCP GLPI
+# Architecture multi-utilisateur : aucun user_token n'est stocké dans .env
+# (chaque utilisateur fournit sa propre clé API GLPI depuis le frontend MCP).
 #
 # Usage interactif :
 #   ./install.sh
@@ -11,8 +13,7 @@ set -euo pipefail
 #   ./install.sh --non-interactive \
 #     --glpi-url https://glpi.exemple.fr \
 #     --glpi-version 11 \
-#     --app-token "$APP_TOKEN" \
-#     --user-token "$USER_TOKEN" \
+#     --app-token "$GLPI_APP_TOKEN" \
 #     --transport httpStream --host 127.0.0.1 --port 8443 \
 #     --readonly true
 # ==============================================================================
@@ -28,26 +29,26 @@ CA_CERT="${NODE_EXTRA_CA_CERTS:-}"
 NPM_REGISTRY="https://forgejo.home.lab/api/packages/pablo/npm/"
 
 CFG_GLPI_URL="${GLPI_URL:-}"
-CFG_GLPI_VERSION="${GLPI_VERSION:-10}"
+CFG_GLPI_VERSION="${GLPI_VERSION:-11}"
 CFG_APP_TOKEN="${GLPI_APP_TOKEN:-}"
-CFG_USER_TOKEN="${GLPI_USER_TOKEN:-}"
-CFG_USER_TOKEN_FROM_HEADER="${GLPI_USER_TOKEN_FROM_HEADER:-true}"
 CFG_VERIFY_TLS="${GLPI_VERIFY_TLS:-false}"
 CFG_READONLY="${GLPI_READONLY:-true}"
 CFG_HIDE_WRITE="${GLPI_HIDE_WRITE_TOOLS_IN_READONLY:-false}"
 CFG_STRIP_HTML="${GLPI_STRIP_HTML:-true}"
-CFG_TRANSPORT="${MCP_TRANSPORT:-stdio}"
+CFG_TRANSPORT="${MCP_TRANSPORT:-httpStream}"
 CFG_HTTP_HOST="${MCP_HTTP_HOST:-127.0.0.1}"
 CFG_HTTP_PORT="${MCP_HTTP_PORT:-8443}"
 CFG_HTTP_ENDPOINT="${MCP_HTTP_ENDPOINT:-/mcp}"
 CFG_AUTH_TOKEN="${MCP_AUTH_TOKEN:-}"
+CFG_SCOPE_IDLE_TTL="${MCP_SCOPE_IDLE_TTL:-1800}"
 CFG_TOOL_GROUPS="${MCP_ENABLED_TOOL_GROUPS:-read,write,events,approval}"
-CFG_POLL_INTERVAL="${GLPI_EVENT_POLL_INTERVAL:-0}"
 CFG_DATA_DIR="${GLPI_DATA_DIR:-./data}"
 
 usage() {
   cat <<'EOF'
-Installation et configuration du serveur MCP GLPIA.
+Installation et configuration du serveur MCP multi-utilisateur GLPIA.
+Aucun user_token ni compte de service n'est stocké dans .env : chaque utilisateur
+fournit sa clé API GLPI personnelle dans les en-têtes du frontend MCP.
 
 Options :
   --non-interactive          Ne pose aucune question (utilise les flags / variables d'env)
@@ -59,20 +60,19 @@ Options :
 
 Paramètres de configuration (.env) :
   --glpi-url <url>           URL de l'instance GLPI (ex. https://glpi.exemple.fr)
-  --glpi-version <10|11>     Version API GLPI (10=/apirest.php, 11=/api.php/v1)
-  --app-token <token>        GLPI App-Token
-  --user-token <token>       GLPI User-Token (vide pour mode multi-utilisateur LibreChat)
+  --glpi-version <10|11>     Version API GLPI (10=/apirest.php, 11=/api.php/v1 ; défaut: 11)
+  --app-token <token>        GLPI App-Token (Client API de l'instance GLPI)
   --verify-tls <true|false>  Vérifier le certificat TLS de GLPI (défaut: false)
-  --readonly <true|false>    Mode lecture seule (défaut: true)
+  --readonly <true|false>    Mode lecture seule global (défaut: true)
   --hide-write <true|false>  Masquer les outils d'écriture en mode lecture seule
   --strip-html <true|false>  Convertir le HTML GLPI en texte clair (défaut: true)
-  --transport <stdio|httpStream>  Transport MCP (défaut: stdio)
+  --transport <httpStream|stdio>  Transport MCP (défaut: httpStream)
   --host <ip>                Hôte HTTP (défaut: 127.0.0.1)
   --port <port>              Port HTTP (défaut: 8443)
   --endpoint <path>          Endpoint HTTP (défaut: /mcp)
-  --auth-token <token>       Jeton MCP_AUTH_TOKEN (optionnel)
+  --auth-token <token>       Jeton MCP_AUTH_TOKEN optionnel (vide si Bearer=user_token)
+  --scope-idle-ttl <sec>     Expiration d'inactivité des sessions utilisateur (défaut: 1800)
   --tool-groups <csv>        Groupes d'outils : read,write,events,approval
-  --poll-interval <sec>      Intervalle de polling événements (0 = désactivé)
   --data-dir <dir>           Répertoire SQLite des événements (défaut: ./data)
   -h, --help                 Affiche cette aide
 EOF
@@ -89,7 +89,6 @@ while [[ $# -gt 0 ]]; do
     --glpi-url) CFG_GLPI_URL="$2"; shift 2 ;;
     --glpi-version) CFG_GLPI_VERSION="$2"; shift 2 ;;
     --app-token) CFG_APP_TOKEN="$2"; shift 2 ;;
-    --user-token) CFG_USER_TOKEN="$2"; shift 2 ;;
     --verify-tls) CFG_VERIFY_TLS="$2"; shift 2 ;;
     --readonly) CFG_READONLY="$2"; shift 2 ;;
     --hide-write) CFG_HIDE_WRITE="$2"; shift 2 ;;
@@ -99,8 +98,8 @@ while [[ $# -gt 0 ]]; do
     --port) CFG_HTTP_PORT="$2"; shift 2 ;;
     --endpoint) CFG_HTTP_ENDPOINT="$2"; shift 2 ;;
     --auth-token) CFG_AUTH_TOKEN="$2"; shift 2 ;;
+    --scope-idle-ttl) CFG_SCOPE_IDLE_TTL="$2"; shift 2 ;;
     --tool-groups) CFG_TOOL_GROUPS="$2"; shift 2 ;;
-    --poll-interval) CFG_POLL_INTERVAL="$2"; shift 2 ;;
     --data-dir) CFG_DATA_DIR="$2"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
     *) echo "Option inconnue : $1" >&2; usage >&2; exit 1 ;;
@@ -183,7 +182,7 @@ prompt_val() {
   printf '%s' "${ans:-$def}"
 }
 
-# 5. Assistant de configuration .env
+# 5. Assistant de configuration .env (zéro user_token côté serveur)
 configure_env() {
   if [[ -f ".env" && "$FORCE_ENV" != "true" ]]; then
     if [[ "$NON_INTERACTIVE" == "true" ]]; then
@@ -206,24 +205,23 @@ configure_env() {
 
   if [[ "$NON_INTERACTIVE" != "true" ]]; then
     echo
-    info "Configuration de GLPIA (.env)"
+    info "Configuration de GLPIA (.env — mode multi-utilisateur, aucun user_token stocké)"
     CFG_GLPI_URL="$(prompt_val "URL de l'instance GLPI (ex. https://glpi.exemple.fr)" "${CFG_GLPI_URL:-https://glpi.exemple.fr}")"
     CFG_GLPI_VERSION="$(prompt_val "Version GLPI (10=/apirest.php, 11=/api.php/v1)" "$CFG_GLPI_VERSION")"
-    CFG_APP_TOKEN="$(prompt_val "GLPI App-Token" "$CFG_APP_TOKEN" true)"
-    CFG_USER_TOKEN="$(prompt_val "GLPI User-Token (laisser vide en mode multi-utilisateur LibreChat)" "$CFG_USER_TOKEN" true)"
+    CFG_APP_TOKEN="$(prompt_val "GLPI App-Token (client API serveur)" "$CFG_APP_TOKEN" true)"
     CFG_VERIFY_TLS="$(prompt_val "Vérifier le certificat TLS de GLPI ? (true/false)" "$CFG_VERIFY_TLS")"
-    CFG_READONLY="$(prompt_val "Mode lecture seule (recommandé par défaut) ? (true/false)" "$CFG_READONLY")"
+    CFG_READONLY="$(prompt_val "Mode lecture seule global ? (true/false)" "$CFG_READONLY")"
     if [[ "$CFG_READONLY" == "true" ]]; then
       CFG_HIDE_WRITE="$(prompt_val "Masquer les outils d'écriture en mode lecture seule ? (true/false)" "$CFG_HIDE_WRITE")"
     fi
-    CFG_TRANSPORT="$(prompt_val "Transport MCP (stdio ou httpStream)" "$CFG_TRANSPORT")"
+    CFG_TRANSPORT="$(prompt_val "Transport MCP (httpStream ou stdio)" "$CFG_TRANSPORT")"
     if [[ "$CFG_TRANSPORT" == "httpStream" ]]; then
       CFG_HTTP_HOST="$(prompt_val "Adresse d'écoute HTTP (127.0.0.1 ou 0.0.0.0)" "$CFG_HTTP_HOST")"
       CFG_HTTP_PORT="$(prompt_val "Port HTTP" "$CFG_HTTP_PORT")"
       CFG_HTTP_ENDPOINT="$(prompt_val "Chemin endpoint HTTP" "$CFG_HTTP_ENDPOINT")"
-      CFG_AUTH_TOKEN="$(prompt_val "Jeton MCP_AUTH_TOKEN (optionnel, vide si Bearer=user_token)" "$CFG_AUTH_TOKEN" true)"
+      CFG_AUTH_TOKEN="$(prompt_val "Jeton MCP_AUTH_TOKEN (laisser vide si Bearer=user_token)" "$CFG_AUTH_TOKEN" true)"
+      CFG_SCOPE_IDLE_TTL="$(prompt_val "Expiration d'inactivité des sessions utilisateur en secondes" "$CFG_SCOPE_IDLE_TTL")"
     fi
-    CFG_POLL_INTERVAL="$(prompt_val "Intervalle polling événements GLPI en secondes (0=off)" "$CFG_POLL_INTERVAL")"
   fi
 
   [[ -n "$CFG_GLPI_URL" ]] || CFG_GLPI_URL="https://glpi.exemple.fr"
@@ -231,11 +229,10 @@ configure_env() {
   umask 077
   cat > .env <<EOF
 # Généré par ./install.sh le $(date -Iseconds)
+# Architecture multi-utilisateur : aucun user_token n'est stocké dans ce fichier.
 GLPI_URL=${CFG_GLPI_URL}
 GLPI_VERSION=${CFG_GLPI_VERSION}
 GLPI_APP_TOKEN=${CFG_APP_TOKEN}
-GLPI_USER_TOKEN=${CFG_USER_TOKEN}
-GLPI_USER_TOKEN_FROM_HEADER=${CFG_USER_TOKEN_FROM_HEADER}
 GLPI_VERIFY_TLS=${CFG_VERIFY_TLS}
 GLPI_TIMEOUT_MS=15000
 GLPI_AUTO_ELEVATE_PROFILE=true
@@ -264,12 +261,13 @@ MCP_HTTP_ENDPOINT=${CFG_HTTP_ENDPOINT}
 MCP_HTTP_STATELESS=false
 MCP_AUTH_TOKEN=${CFG_AUTH_TOKEN}
 MCP_MAX_SCOPES=200
+MCP_SCOPE_IDLE_TTL=${CFG_SCOPE_IDLE_TTL}
 MCP_ENABLED_TOOL_GROUPS=${CFG_TOOL_GROUPS}
 MCP_DISABLED_TOOLS=
 MCP_EXPOSE_RESOURCES=true
 
 GLPI_DATA_DIR=${CFG_DATA_DIR}
-GLPI_EVENT_POLL_INTERVAL=${CFG_POLL_INTERVAL}
+GLPI_EVENT_POLL_INTERVAL=0
 GLPI_EVENT_LOOKBACK=60
 GLPI_EVENT_POLL_LIMIT=200
 GLPI_EVENT_PRUNE_DAYS=7
@@ -295,19 +293,11 @@ print_usage_snippets() {
   if [[ "$CFG_TRANSPORT" == "httpStream" ]]; then
     echo "  Démarrer le serveur HTTP :  npm run start:http"
     echo "  Endpoint MCP             :  http://${CFG_HTTP_HOST}:${CFG_HTTP_PORT}${CFG_HTTP_ENDPOINT}"
+    echo "  Endpoint lecture seule   :  http://${CFG_HTTP_HOST}:${CFG_HTTP_PORT}${CFG_HTTP_ENDPOINT}?readonly=true"
+    echo "  Authentification         :  chaque utilisateur saisit sa clé API GLPI dans le frontend (Authorization: Bearer <cle> ou X-GLPI-User-Token)."
   else
-    echo "  Démarrer en stdio        :  npm start"
-    echo "  Configuration MCP stdio  :"
-    cat <<EOF
-  {
-    "mcpServers": {
-      "glpia": {
-        "command": "node",
-        "args": ["${SCRIPT_DIR}/dist/index.js"]
-      }
-    }
-  }
-EOF
+    echo "  Démarrer en stdio        :  node ${SCRIPT_DIR}/dist/index.js --stdio"
+    echo "  Note : en mode multi-utilisateur, le transport httpStream est recommandé pour transmettre le user_token par en-tête."
   fi
 }
 

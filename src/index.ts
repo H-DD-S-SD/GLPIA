@@ -23,7 +23,7 @@ import {
   type McpAuthSession,
 } from "./mcp/scopes.js";
 
-export const GLPIA_VERSION = "0.2.0" as const;
+export const GLPIA_VERSION = "0.3.0" as const;
 export const VERSION = GLPIA_VERSION;
 
 export {
@@ -44,6 +44,8 @@ export {
   createHttpAuthenticator,
   extractBearerOrApiKey,
   extractGlpiUserToken,
+  extractReadOnlyOverride,
+  isEffectiveReadOnly,
   type McpAuthSession,
   type SessionScope,
 } from "./mcp/scopes.js";
@@ -162,33 +164,26 @@ export function createGlpiaServer(cfg: ResolvedConfig): GlpiaRuntime {
     approval: defaultApproval,
     store,
     resolveScope: (session) => scopes.resolve(session),
+    requireUserScope: (session) => scopes.requireUserScope(session),
   });
   registerResources(server, {
     config: cfg,
     service: defaultService,
     store,
     resolveScope: (session) => scopes.resolve(session),
+    requireUserScope: (session) => scopes.requireUserScope(session),
   });
 
-  let collector: GlpiEventCollector | null = null;
-  if (cfg.events.pollIntervalSec > 0 && cfg.glpi.configured) {
-    collector = new GlpiEventCollector(defaultService, store, {
-      lookbackSec: cfg.events.lookbackSec,
-      pollLimit: cfg.events.pollLimit,
-      onError: (e) => log("warn", "Erreur de collecte GLPI", { error: String(e) }),
-      onInsert: (evs) => {
-        log("info", `${evs.length} nouvel(aux) événement(s) GLPI détecté(s)`, {
-          types: evs.map((e) => `${e.type}#${e.ticket_id}`),
-        });
-      },
-    });
+  const collector: GlpiEventCollector | null = null;
+  if (cfg.events.pollIntervalSec > 0) {
+    log(
+      "warn",
+      "GLPI_EVENT_POLL_INTERVAL ignoré : en mode multi-utilisateur sans compte de service, aucun user_token global n'est stocké dans .env.",
+      { pollIntervalSec: cfg.events.pollIntervalSec },
+    );
   }
 
   const start = async (): Promise<void> => {
-    if (collector && cfg.events.pollIntervalSec > 0) {
-      collector.start(cfg.events.pollIntervalSec);
-      log("info", "Collecteur d'événements démarré", { intervalSec: cfg.events.pollIntervalSec });
-    }
     if (cfg.mcp.transport === "httpStream") {
       await server.start({
         transportType: "httpStream",
@@ -199,12 +194,12 @@ export function createGlpiaServer(cfg: ResolvedConfig): GlpiaRuntime {
           stateless: cfg.mcp.httpStateless,
         },
       });
-      log("info", "Serveur MCP GLPIA démarré (HTTP Stream)", {
+      log("info", "Serveur MCP GLPIA démarré (HTTP Stream multi-utilisateur)", {
         url: `http://${cfg.mcp.httpHost}:${cfg.mcp.httpPort}${cfg.mcp.httpEndpoint}`,
         stateless: cfg.mcp.httpStateless,
         readOnly: cfg.writes.readOnly,
         tools: registeredTools.length,
-        auth: cfg.mcp.authToken ? "token" : cfg.glpi.userTokenFromHeader ? "per-user-header" : "none",
+        auth: cfg.mcp.authToken ? "mcp-token+user-header" : "per-user-header",
       });
     } else {
       await server.start({ transportType: "stdio" });
@@ -217,7 +212,6 @@ export function createGlpiaServer(cfg: ResolvedConfig): GlpiaRuntime {
   };
 
   const shutdown = async (): Promise<void> => {
-    collector?.stop();
     await scopes.closeAll();
     store.close();
   };
@@ -231,7 +225,7 @@ function printHelp(): void {
 Usage : glpia [options]
 
 Options CLI (surchargent .env) :
-  --stdio | --http          Transport MCP (défaut: stdio)
+  --http | --stdio          Transport MCP (défaut: httpStream multi-utilisateur)
   --host <ip>               Hôte HTTP (défaut: 127.0.0.1)
   --port <port>             Port HTTP (défaut: 8443)
   --endpoint <path>         Endpoint HTTP Stream (défaut: /mcp)

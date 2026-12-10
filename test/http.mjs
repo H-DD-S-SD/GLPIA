@@ -1,4 +1,4 @@
-// Test HTTP Stream + SSE + authentification Bearer/X-API-Key + clé utilisateur LibreChat.
+// Test HTTP Stream + SSE + authentification Bearer/X-API-Key + clé utilisateur frontend + option readonly.
 import { spawn } from "node:child_process";
 import { createServer } from "node:http";
 import assert from "node:assert/strict";
@@ -51,7 +51,12 @@ function parseSseData(body) {
     const unauth = await fetch(`http://127.0.0.1:${port}/mcp`, {
       method: "POST",
       headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream" },
-      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "t", version: "1" } } }),
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "initialize",
+        params: { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "t", version: "1" } },
+      }),
     });
     assert.equal(unauth.status, 401, "Requête sans jeton doit renvoyer 401");
 
@@ -62,7 +67,12 @@ function parseSseData(body) {
         "Content-Type": "application/json",
         Accept: "application/json, text/event-stream",
       },
-      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "t", version: "1" } } }),
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "initialize",
+        params: { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "t", version: "1" } },
+      }),
     });
     assert.equal(wrong.status, 401, "Mauvais jeton doit renvoyer 401");
 
@@ -109,7 +119,7 @@ function parseSseData(body) {
     });
     assert.equal(toolsRes.status, 200);
     const toolsJson = parseSseData(await toolsRes.text());
-    assert.equal(toolsJson.result.tools.length, 31, "31 outils attendus");
+    assert.equal(toolsJson.result.tools.length, 56, "56 outils attendus");
 
     const sseCtrl = new AbortController();
     const sseTimer = setTimeout(() => sseCtrl.abort(), 500);
@@ -131,7 +141,8 @@ function parseSseData(body) {
 }
 
 // =========================================================================
-// Partie 2 : Clé utilisateur GLPI transmise par LibreChat UI (sans .env user_token)
+// Partie 2 : Multi-utilisateur LibreChat UI (aucun user_token dans .env)
+//            + durcissement lecture seule côté frontend
 // =========================================================================
 {
   const glpiServer = createServer((req, res) => {
@@ -190,17 +201,16 @@ function parseSseData(body) {
       GLPI_URL: `http://127.0.0.1:${glpiPort}`,
       GLPI_VERSION: "10",
       GLPI_APP_TOKEN: "app-secret",
-      GLPI_USER_TOKEN: "", // Volontairement vide : fourni par LibreChat UI !
       GLPI_READONLY: "false",
-      MCP_AUTH_TOKEN: "",  // LibreChat envoie le user_token GLPI en Bearer
+      MCP_AUTH_TOKEN: "",
       GLPI_EVENT_POLL_INTERVAL: "0",
       LOG_LEVEL: "error",
     },
     stdio: ["ignore", "pipe", "pipe"],
   });
 
-  async function mcpCall(sessionId, headers, id, method, params = {}) {
-    const res = await fetch(`http://127.0.0.1:${port}/mcp`, {
+  async function mcpCall(endpoint, sessionId, headers, id, method, params = {}) {
+    const res = await fetch(`http://127.0.0.1:${port}${endpoint}`, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -215,8 +225,8 @@ function parseSseData(body) {
     return { res, body };
   }
 
-  async function callTool(sessionId, headers, id, name, args = {}) {
-    const { body } = await mcpCall(sessionId, headers, id, "tools/call", { name, arguments: args });
+  async function callTool(endpoint, sessionId, headers, id, name, args = {}) {
+    const { body } = await mcpCall(endpoint, sessionId, headers, id, "tools/call", { name, arguments: args });
     const text = body.result?.content?.find((c) => c.type === "text")?.text ?? "{}";
     return JSON.parse(text);
   }
@@ -224,8 +234,8 @@ function parseSseData(body) {
   try {
     await waitReady(port);
 
-    // 1) LibreChat découvre le serveur sans clé (initialize doit réussir)
-    const init = await mcpCall(null, {}, 1, "initialize", {
+    // 1) Découverte sans clé (initialize doit réussir)
+    const init = await mcpCall("/mcp", null, {}, 1, "initialize", {
       protocolVersion: "2025-11-25",
       capabilities: {},
       clientInfo: { name: "librechat-ui", version: "1.0" },
@@ -233,42 +243,66 @@ function parseSseData(body) {
     const sessionId = init.res.headers.get("mcp-session-id");
     assert.ok(sessionId);
 
-    // 2) Appel sans clé -> session.active=false avec diagnostic explicite
-    const noKeyInfo = await callTool(sessionId, {}, 2, "glpi_get_instance_info");
+    // 2) Appel sans clé -> instance info diagnostique l'absence, whoami renvoie MISSING_USER_TOKEN
+    const noKeyInfo = await callTool("/mcp", sessionId, {}, 2, "glpi_get_instance_info");
     assert.equal(noKeyInfo.instance.has_app_token, true);
-    assert.equal(noKeyInfo.instance.has_user_token, false);
     assert.equal(noKeyInfo.session.active, false);
-    assert.match(String(noKeyInfo.session.error), /GLPI_USER_TOKEN|LibreChat/);
+    assert.equal(noKeyInfo.mcp_config.glpi.auth_mode, "per-user-header");
+
+    const noKeyWhoami = await callTool("/mcp", sessionId, {}, 3, "glpi_whoami");
+    assert.equal(noKeyWhoami.error, "MISSING_USER_TOKEN");
+    assert.equal(noKeyWhoami.status, 401);
 
     // 3) Sur la MÊME session, LibreChat transmet le user_token saisi (Authorization: Bearer)
-    const aliceInfo = await callTool(sessionId, { Authorization: "Bearer tok-alice" }, 3, "glpi_get_instance_info");
+    const aliceInfo = await callTool("/mcp", sessionId, { Authorization: "Bearer tok-alice" }, 4, "glpi_get_instance_info");
     assert.equal(aliceInfo.session.active, true);
     assert.equal(aliceInfo.session.error, null);
     assert.equal(aliceInfo.session.login, "alice");
     assert.equal(aliceInfo.session.user_id, 10);
     assert.equal(aliceInfo.instance.glpi_version, "10.0.18");
+    assert.equal(aliceInfo.effective_read_only, false);
 
-    // 4) Alice prépare une action : elle est isolée dans le scope d'Alice
+    // 4) Durcissement lecture seule côté frontend via X-GLPI-Readonly
+    const aliceRoInfo = await callTool(
+      "/mcp",
+      sessionId,
+      { Authorization: "Bearer tok-alice", "X-GLPI-Readonly": "true" },
+      5,
+      "glpi_get_instance_info",
+    );
+    assert.equal(aliceRoInfo.effective_read_only, true);
+    const aliceRoWrite = await callTool(
+      "/mcp",
+      sessionId,
+      { Authorization: "Bearer tok-alice", "X-GLPI-Readonly": "true" },
+      6,
+      "glpi_add_followup_plan",
+      { ticket_id: 1, content: "Bloqué" },
+    );
+    assert.equal(aliceRoWrite.error, "READ_ONLY");
+
+    // 5) Alice prépare une action (sans X-GLPI-Readonly) : isolée dans son scope
     const planAlice = await callTool(
+      "/mcp",
       sessionId,
       { Authorization: "Bearer tok-alice" },
-      4,
+      7,
       "glpi_add_followup_plan",
       { ticket_id: 1, content: "Suivi Alice" },
     );
     assert.equal(planAlice.status, "pending_confirmation");
 
-    // 5) Bob utilise X-GLPI-User-Token (ou une autre session Bearer) -> session Bob & file d'approbation vide
-    const bobInfo = await callTool(sessionId, { "X-GLPI-User-Token": "tok-bob" }, 5, "glpi_get_instance_info");
+    // 6) Bob utilise X-GLPI-User-Token -> session Bob & file d'approbation vide
+    const bobInfo = await callTool("/mcp", sessionId, { "X-GLPI-User-Token": "tok-bob" }, 8, "glpi_get_instance_info");
     assert.equal(bobInfo.session.active, true);
     assert.equal(bobInfo.session.login, "bob");
     assert.equal(bobInfo.session.user_id, 20);
 
-    const bobPending = await callTool(sessionId, { "X-GLPI-User-Token": "tok-bob" }, 6, "glpi_pending_actions");
+    const bobPending = await callTool("/mcp", sessionId, { "X-GLPI-User-Token": "tok-bob" }, 9, "glpi_pending_actions");
     assert.equal(bobPending.count, 0, "les actions en attente d'Alice ne doivent pas fuiter vers Bob");
 
-    // 6) Mauvaise clé GLPI -> erreur 401 remontée dans session.error
-    const badInfo = await callTool(sessionId, { Authorization: "Bearer tok-invalid" }, 7, "glpi_get_instance_info");
+    // 7) Mauvaise clé GLPI -> erreur 401 remontée dans session.error
+    const badInfo = await callTool("/mcp", sessionId, { Authorization: "Bearer tok-invalid" }, 10, "glpi_get_instance_info");
     assert.equal(badInfo.session.active, false);
     assert.match(String(badInfo.session.error), /ERROR_GLPI_LOGIN_USER_TOKEN/);
   } finally {
@@ -277,4 +311,4 @@ function parseSseData(body) {
   }
 }
 
-console.error("[http] HTTP Stream + SSE + Auth Bearer/X-API-Key + LibreChat user_token OK");
+console.error("[http] HTTP Stream + SSE + Auth Bearer/X-API-Key + Multi-utilisateur + Readonly frontend OK");

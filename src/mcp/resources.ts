@@ -9,27 +9,31 @@ export interface ResourceDeps {
   service: GlpiService;
   store: EventStore;
   resolveScope?: (session?: McpAuthSession) => Pick<SessionScope, "service">;
+  requireUserScope?: (session?: McpAuthSession) => Pick<SessionScope, "service">;
 }
 
 /**
  * Enregistre les ressources MCP :
  *   - `glpi://config`                 : configuration effective du serveur MCP (sans secrets)
- *   - `glpi://tickets/{id}`           : détail normalisé d'un ticket GLPI
- *   - `glpi://tickets/{id}/timeline`  : timeline chronologique d'un ticket GLPI
+ *   - `glpi://tickets/{id}`           : détail normalisé d'un ticket GLPI (nécessite user_token)
+ *   - `glpi://tickets/{id}/timeline`  : timeline chronologique d'un ticket GLPI (nécessite user_token)
  *   - `glpi://events/pending`         : événements détectés non encore consommés
  */
 export function registerResources(server: FastMCP<McpAuthSession>, deps: ResourceDeps): void {
-  const { config, service: defaultService, store, resolveScope } = deps;
+  const { config, service: defaultService, store, resolveScope, requireUserScope } = deps;
   if (!config.mcp.exposeResources) return;
 
-  const getService = (auth?: McpAuthSession): GlpiService =>
-    resolveScope ? resolveScope(auth).service : defaultService;
+  const getUserService = (auth?: McpAuthSession): GlpiService => {
+    if (requireUserScope) return requireUserScope(auth).service;
+    if (resolveScope) return resolveScope(auth).service;
+    return defaultService;
+  };
 
   server.addResource({
     uri: "glpi://config",
     name: "Configuration active du serveur MCP GLPIA",
     description:
-      "Paramètres effectifs du serveur MCP (transport, groupes d'outils, limites, lecture seule, options client GLPI) sans aucun secret.",
+      "Paramètres effectifs du serveur MCP (transport, mode multi-utilisateur, groupes d'outils, limites, lecture seule, options client GLPI) sans aucun secret.",
     mimeType: "application/json",
     load: async () => ({
       text: JSON.stringify(publicConfigView(config), null, 2),
@@ -44,7 +48,7 @@ export function registerResources(server: FastMCP<McpAuthSession>, deps: Resourc
     mimeType: "application/json",
     arguments: [{ name: "id", required: true }],
     load: async (args, auth) => {
-      const t = await getService(auth).getTicket(Number(args.id));
+      const t = await getUserService(auth).getTicket(Number(args.id));
       return { text: JSON.stringify(t, null, 2), mimeType: "application/json" };
     },
   });
@@ -56,7 +60,7 @@ export function registerResources(server: FastMCP<McpAuthSession>, deps: Resourc
     mimeType: "application/json",
     arguments: [{ name: "id", required: true }],
     load: async (args, auth) => ({
-      text: JSON.stringify(await getService(auth).getTimeline(Number(args.id)), null, 2),
+      text: JSON.stringify(await getUserService(auth).getTimeline(Number(args.id)), null, 2),
       mimeType: "application/json",
     }),
   });
