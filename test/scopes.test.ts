@@ -1,10 +1,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import type http from "node:http";
-import { loadConfig } from "../src/config.js";
-import { GlpiClient } from "../src/glpi/client.js";
-import { GlpiNotConfiguredError } from "../src/glpi/errors.js";
-import { GlpiService } from "../src/service/service.js";
+import { GlpiClient, GlpiNotConfiguredError, GlpiService } from "@pablo/glpi-api";
+import { loadConfig, toGlpiClientConfig, toGlpiServiceOptions } from "../src/config.js";
 import { ApprovalStore } from "../src/mcp/approval.js";
 import {
   ScopeManager,
@@ -47,7 +45,7 @@ test("extractGlpiUserToken : lit Bearer, user_token, X-API-Key, X-GLPI-User-Toke
 });
 
 test("createHttpAuthenticator : sans MCP_AUTH_TOKEN accepte initialize vide et propage la clé utilisateur", async () => {
-  const cfg = loadConfig({ MCP_TRANSPORT: "httpStream", MCP_AUTH_TOKEN: "" });
+  const cfg = loadConfig({ GLPI_URL: "http://glpi.test", MCP_TRANSPORT: "httpStream", MCP_AUTH_TOKEN: "" });
   const auth = createHttpAuthenticator(cfg);
   assert.ok(auth, "authenticator doit être actif pour capturer les en-têtes LibreChat");
 
@@ -59,7 +57,7 @@ test("createHttpAuthenticator : sans MCP_AUTH_TOKEN accepte initialize vide et p
 });
 
 test("createHttpAuthenticator : avec MCP_AUTH_TOKEN exige le jeton MCP et lit X-GLPI-User-Token", async () => {
-  const cfg = loadConfig({ MCP_TRANSPORT: "httpStream", MCP_AUTH_TOKEN: "mcp-only" });
+  const cfg = loadConfig({ GLPI_URL: "http://glpi.test", MCP_TRANSPORT: "httpStream", MCP_AUTH_TOKEN: "mcp-only" });
   const auth = createHttpAuthenticator(cfg);
   assert.ok(auth);
 
@@ -72,10 +70,10 @@ test("createHttpAuthenticator : avec MCP_AUTH_TOKEN exige le jeton MCP et lit X-
 
 test("ScopeManager : isole les clients, caches et approbations par user_token", () => {
   const cfg = loadConfig({ GLPI_URL: "http://glpi.test", GLPI_APP_TOKEN: "app", GLPI_USER_TOKEN: "" });
-  const defClient = new GlpiClient(cfg);
+  const defClient = new GlpiClient(toGlpiClientConfig(cfg));
   const defScope = {
     client: defClient,
-    service: new GlpiService(defClient, cfg),
+    service: new GlpiService(defClient, toGlpiServiceOptions(cfg)),
     approval: new ApprovalStore(300),
   };
   const mgr = new ScopeManager(cfg, defScope, 2);
@@ -105,16 +103,16 @@ test("GlpiClient + getInstanceInfo : diagnostique l'absence de user_token sans B
 
   try {
     const cfg = loadConfig({ GLPI_URL: "http://glpi.test", GLPI_APP_TOKEN: "app", GLPI_USER_TOKEN: "" });
-    const client = new GlpiClient(cfg);
+    const client = new GlpiClient(toGlpiClientConfig(cfg));
     await assert.rejects(() => client.getFullSession(), GlpiNotConfiguredError);
-    assert.equal(fetchCalled, 0, "ne doit pas envoyer Authorization: Basic Og== quand aucun identifiant n'est défini");
+    assert.equal(fetchCalled, 0, "ne doit pas envoyer Authorization: Basic vide quand aucun identifiant n'est défini");
 
-    const svc = new GlpiService(client, cfg);
+    const svc = new GlpiService(client, toGlpiServiceOptions(cfg));
     const info = await svc.getInstanceInfo();
-    assert.equal((info["instance"] as Record<string, unknown>)["has_app_token"], true);
-    assert.equal((info["instance"] as Record<string, unknown>)["has_user_token"], false);
-    assert.equal((info["session"] as Record<string, unknown>)["active"], false);
-    assert.match(String((info["session"] as Record<string, unknown>)["error"]), /GLPI_USER_TOKEN|LibreChat/);
+    assert.equal(info.instance.has_app_token, true);
+    assert.equal(info.instance.has_user_token, false);
+    assert.equal(info.session.active, false);
+    assert.match(String(info.session.error), /GLPI_USER_TOKEN|LibreChat/);
   } finally {
     globalThis.fetch = originalFetch;
   }

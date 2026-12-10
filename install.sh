@@ -1,0 +1,320 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# ==============================================================================
+# GLPIA — Script d'installation et de configuration du serveur MCP GLPI
+#
+# Usage interactif :
+#   ./install.sh
+#
+# Usage non-interactif (CI / automation / déploiement) :
+#   ./install.sh --non-interactive \
+#     --glpi-url https://glpi.exemple.fr \
+#     --glpi-version 11 \
+#     --app-token "$APP_TOKEN" \
+#     --user-token "$USER_TOKEN" \
+#     --transport httpStream --host 127.0.0.1 --port 8443 \
+#     --readonly true
+# ==============================================================================
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+cd "$SCRIPT_DIR"
+
+NON_INTERACTIVE=false
+SKIP_INSTALL=false
+SKIP_CHECK=false
+FORCE_ENV=false
+CA_CERT="${NODE_EXTRA_CA_CERTS:-}"
+NPM_REGISTRY="https://forgejo.home.lab/api/packages/pablo/npm/"
+
+CFG_GLPI_URL="${GLPI_URL:-}"
+CFG_GLPI_VERSION="${GLPI_VERSION:-10}"
+CFG_APP_TOKEN="${GLPI_APP_TOKEN:-}"
+CFG_USER_TOKEN="${GLPI_USER_TOKEN:-}"
+CFG_USER_TOKEN_FROM_HEADER="${GLPI_USER_TOKEN_FROM_HEADER:-true}"
+CFG_VERIFY_TLS="${GLPI_VERIFY_TLS:-false}"
+CFG_READONLY="${GLPI_READONLY:-true}"
+CFG_HIDE_WRITE="${GLPI_HIDE_WRITE_TOOLS_IN_READONLY:-false}"
+CFG_STRIP_HTML="${GLPI_STRIP_HTML:-true}"
+CFG_TRANSPORT="${MCP_TRANSPORT:-stdio}"
+CFG_HTTP_HOST="${MCP_HTTP_HOST:-127.0.0.1}"
+CFG_HTTP_PORT="${MCP_HTTP_PORT:-8443}"
+CFG_HTTP_ENDPOINT="${MCP_HTTP_ENDPOINT:-/mcp}"
+CFG_AUTH_TOKEN="${MCP_AUTH_TOKEN:-}"
+CFG_TOOL_GROUPS="${MCP_ENABLED_TOOL_GROUPS:-read,write,events,approval}"
+CFG_POLL_INTERVAL="${GLPI_EVENT_POLL_INTERVAL:-0}"
+CFG_DATA_DIR="${GLPI_DATA_DIR:-./data}"
+
+usage() {
+  cat <<'EOF'
+Installation et configuration du serveur MCP GLPIA.
+
+Options :
+  --non-interactive          Ne pose aucune question (utilise les flags / variables d'env)
+  --force-env                Écrase un fichier .env existant (sauvegarde .env.bak)
+  --skip-install             Ne relance pas npm install / npm run build
+  --skip-check               Ne lance pas la vérification post-install (--print-config)
+  --ca-cert <chemin>         Certificat CA PEM pour le registre npm privé (NODE_EXTRA_CA_CERTS)
+  --registry <url>           URL du registre npm pour @pablo (défaut: Forgejo homelab)
+
+Paramètres de configuration (.env) :
+  --glpi-url <url>           URL de l'instance GLPI (ex. https://glpi.exemple.fr)
+  --glpi-version <10|11>     Version API GLPI (10=/apirest.php, 11=/api.php/v1)
+  --app-token <token>        GLPI App-Token
+  --user-token <token>       GLPI User-Token (vide pour mode multi-utilisateur LibreChat)
+  --verify-tls <true|false>  Vérifier le certificat TLS de GLPI (défaut: false)
+  --readonly <true|false>    Mode lecture seule (défaut: true)
+  --hide-write <true|false>  Masquer les outils d'écriture en mode lecture seule
+  --strip-html <true|false>  Convertir le HTML GLPI en texte clair (défaut: true)
+  --transport <stdio|httpStream>  Transport MCP (défaut: stdio)
+  --host <ip>                Hôte HTTP (défaut: 127.0.0.1)
+  --port <port>              Port HTTP (défaut: 8443)
+  --endpoint <path>          Endpoint HTTP (défaut: /mcp)
+  --auth-token <token>       Jeton MCP_AUTH_TOKEN (optionnel)
+  --tool-groups <csv>        Groupes d'outils : read,write,events,approval
+  --poll-interval <sec>      Intervalle de polling événements (0 = désactivé)
+  --data-dir <dir>           Répertoire SQLite des événements (défaut: ./data)
+  -h, --help                 Affiche cette aide
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --non-interactive) NON_INTERACTIVE=true; shift ;;
+    --force-env) FORCE_ENV=true; shift ;;
+    --skip-install) SKIP_INSTALL=true; shift ;;
+    --skip-check) SKIP_CHECK=true; shift ;;
+    --ca-cert) CA_CERT="$2"; shift 2 ;;
+    --registry) NPM_REGISTRY="$2"; shift 2 ;;
+    --glpi-url) CFG_GLPI_URL="$2"; shift 2 ;;
+    --glpi-version) CFG_GLPI_VERSION="$2"; shift 2 ;;
+    --app-token) CFG_APP_TOKEN="$2"; shift 2 ;;
+    --user-token) CFG_USER_TOKEN="$2"; shift 2 ;;
+    --verify-tls) CFG_VERIFY_TLS="$2"; shift 2 ;;
+    --readonly) CFG_READONLY="$2"; shift 2 ;;
+    --hide-write) CFG_HIDE_WRITE="$2"; shift 2 ;;
+    --strip-html) CFG_STRIP_HTML="$2"; shift 2 ;;
+    --transport) CFG_TRANSPORT="$2"; shift 2 ;;
+    --host) CFG_HTTP_HOST="$2"; shift 2 ;;
+    --port) CFG_HTTP_PORT="$2"; shift 2 ;;
+    --endpoint) CFG_HTTP_ENDPOINT="$2"; shift 2 ;;
+    --auth-token) CFG_AUTH_TOKEN="$2"; shift 2 ;;
+    --tool-groups) CFG_TOOL_GROUPS="$2"; shift 2 ;;
+    --poll-interval) CFG_POLL_INTERVAL="$2"; shift 2 ;;
+    --data-dir) CFG_DATA_DIR="$2"; shift 2 ;;
+    -h|--help) usage; exit 0 ;;
+    *) echo "Option inconnue : $1" >&2; usage >&2; exit 1 ;;
+  esac
+done
+
+info() { printf '\033[1;34m[glpia]\033[0m %s\n' "$*"; }
+ok()   { printf '\033[1;32m[ok]\033[0m %s\n' "$*"; }
+warn() { printf '\033[1;33m[warn]\033[0m %s\n' "$*"; }
+fail() { printf '\033[1;31m[err]\033[0m %s\n' "$*" >&2; exit 1; }
+
+# 1. Vérifier Node.js >= 22.5.0 et npm
+check_node() {
+  command -v node >/dev/null 2>&1 || fail "Node.js est requis (>= 22.5.0) mais introuvable dans le PATH."
+  command -v npm >/dev/null 2>&1 || fail "npm est requis mais introuvable dans le PATH."
+
+  local ver major minor
+  ver="$(node -v | sed 's/^v//')"
+  major="$(echo "$ver" | cut -d. -f1)"
+  minor="$(echo "$ver" | cut -d. -f2)"
+  if (( major < 22 || (major == 22 && minor < 5) )); then
+    fail "Node.js v${ver} détecté : GLPIA nécessite Node.js >= 22.5.0 (module natif node:sqlite)."
+  fi
+  ok "Node.js v${ver} / npm $(npm -v)"
+}
+
+# 2. Configurer le CA système si présent (utile pour le registre Forgejo privé)
+setup_ca() {
+  if [[ -n "$CA_CERT" ]]; then
+    [[ -f "$CA_CERT" ]] || fail "Certificat CA introuvable : $CA_CERT"
+    export NODE_EXTRA_CA_CERTS="$CA_CERT"
+    info "Utilisation de NODE_EXTRA_CA_CERTS=$CA_CERT"
+  elif [[ -f "/etc/ssl/certs/ca-certificates.crt" ]]; then
+    export NODE_EXTRA_CA_CERTS="/etc/ssl/certs/ca-certificates.crt"
+  elif [[ -f "/etc/pki/tls/certs/ca-bundle.crt" ]]; then
+    export NODE_EXTRA_CA_CERTS="/etc/pki/tls/certs/ca-bundle.crt"
+  fi
+}
+
+# 3. Garantir .npmrc pour le scope @pablo (@pablo/glpi-api)
+setup_npmrc() {
+  if [[ ! -f ".npmrc" ]] || ! grep -q '^@pablo:registry=' .npmrc; then
+    info "Configuration du registre @pablo dans .npmrc ($NPM_REGISTRY)"
+    printf '@pablo:registry=%s\n' "$NPM_REGISTRY" >> .npmrc
+  fi
+}
+
+# 4. Installer les dépendances et compiler TypeScript
+install_and_build() {
+  if [[ "$SKIP_INSTALL" == "true" ]]; then
+    info "Installation et build ignorés (--skip-install)."
+    return
+  fi
+  info "Installation des dépendances npm (dont @pablo/glpi-api)..."
+  if [[ -f "package-lock.json" ]]; then
+    npm ci --no-audit --no-fund
+  else
+    npm install --no-audit --no-fund
+  fi
+  info "Compilation TypeScript..."
+  npm run build
+  ok "Build terminé (dist/index.js)"
+}
+
+prompt_val() {
+  local label="$1"
+  local def="$2"
+  local secret="${3:-false}"
+  local ans=""
+  if [[ "$secret" == "true" ]]; then
+    if [[ -n "$def" ]]; then
+      read -r -s -p "$label [déjà défini, Entrée pour conserver] : " ans
+    else
+      read -r -s -p "$label : " ans
+    fi
+    echo
+  else
+    read -r -p "$label [$def] : " ans
+  fi
+  printf '%s' "${ans:-$def}"
+}
+
+# 5. Assistant de configuration .env
+configure_env() {
+  if [[ -f ".env" && "$FORCE_ENV" != "true" ]]; then
+    if [[ "$NON_INTERACTIVE" == "true" ]]; then
+      info "Fichier .env existant conservé (utilisez --force-env pour le régénérer)."
+      return
+    fi
+    local overwrite
+    read -r -p "Un fichier .env existe déjà. Le reconfigurer ? (o/N) : " overwrite
+    if [[ ! "$overwrite" =~ ^[oOyY]$ ]]; then
+      info "Fichier .env existant conservé."
+      return
+    fi
+  fi
+
+  if [[ -f ".env" ]]; then
+    cp .env .env.bak
+    chmod 600 .env.bak || true
+    info "Sauvegarde de l'ancien .env dans .env.bak"
+  fi
+
+  if [[ "$NON_INTERACTIVE" != "true" ]]; then
+    echo
+    info "Configuration de GLPIA (.env)"
+    CFG_GLPI_URL="$(prompt_val "URL de l'instance GLPI (ex. https://glpi.exemple.fr)" "${CFG_GLPI_URL:-https://glpi.exemple.fr}")"
+    CFG_GLPI_VERSION="$(prompt_val "Version GLPI (10=/apirest.php, 11=/api.php/v1)" "$CFG_GLPI_VERSION")"
+    CFG_APP_TOKEN="$(prompt_val "GLPI App-Token" "$CFG_APP_TOKEN" true)"
+    CFG_USER_TOKEN="$(prompt_val "GLPI User-Token (laisser vide en mode multi-utilisateur LibreChat)" "$CFG_USER_TOKEN" true)"
+    CFG_VERIFY_TLS="$(prompt_val "Vérifier le certificat TLS de GLPI ? (true/false)" "$CFG_VERIFY_TLS")"
+    CFG_READONLY="$(prompt_val "Mode lecture seule (recommandé par défaut) ? (true/false)" "$CFG_READONLY")"
+    if [[ "$CFG_READONLY" == "true" ]]; then
+      CFG_HIDE_WRITE="$(prompt_val "Masquer les outils d'écriture en mode lecture seule ? (true/false)" "$CFG_HIDE_WRITE")"
+    fi
+    CFG_TRANSPORT="$(prompt_val "Transport MCP (stdio ou httpStream)" "$CFG_TRANSPORT")"
+    if [[ "$CFG_TRANSPORT" == "httpStream" ]]; then
+      CFG_HTTP_HOST="$(prompt_val "Adresse d'écoute HTTP (127.0.0.1 ou 0.0.0.0)" "$CFG_HTTP_HOST")"
+      CFG_HTTP_PORT="$(prompt_val "Port HTTP" "$CFG_HTTP_PORT")"
+      CFG_HTTP_ENDPOINT="$(prompt_val "Chemin endpoint HTTP" "$CFG_HTTP_ENDPOINT")"
+      CFG_AUTH_TOKEN="$(prompt_val "Jeton MCP_AUTH_TOKEN (optionnel, vide si Bearer=user_token)" "$CFG_AUTH_TOKEN" true)"
+    fi
+    CFG_POLL_INTERVAL="$(prompt_val "Intervalle polling événements GLPI en secondes (0=off)" "$CFG_POLL_INTERVAL")"
+  fi
+
+  [[ -n "$CFG_GLPI_URL" ]] || CFG_GLPI_URL="https://glpi.exemple.fr"
+
+  umask 077
+  cat > .env <<EOF
+# Généré par ./install.sh le $(date -Iseconds)
+GLPI_URL=${CFG_GLPI_URL}
+GLPI_VERSION=${CFG_GLPI_VERSION}
+GLPI_APP_TOKEN=${CFG_APP_TOKEN}
+GLPI_USER_TOKEN=${CFG_USER_TOKEN}
+GLPI_USER_TOKEN_FROM_HEADER=${CFG_USER_TOKEN_FROM_HEADER}
+GLPI_VERIFY_TLS=${CFG_VERIFY_TLS}
+GLPI_TIMEOUT_MS=15000
+GLPI_AUTO_ELEVATE_PROFILE=true
+GLPI_PROFILE_PREFERENCE=super-admin,admin
+GLPI_ACTIVE_ENTITY_ID=0
+GLPI_ACTIVE_ENTITY_RECURSIVE=true
+GLPI_CACHE_TTL=30
+GLPI_CACHE_MAX_ENTRIES=5000
+
+GLPI_NAME_CACHE_TTL=600
+GLPI_STRIP_HTML=${CFG_STRIP_HTML}
+GLPI_INCLUDE_RAW=false
+GLPI_DEFAULT_LIMIT=25
+GLPI_MAX_LIMIT=200
+
+GLPI_READONLY=${CFG_READONLY}
+GLPI_HIDE_WRITE_TOOLS_IN_READONLY=${CFG_HIDE_WRITE}
+GLPI_PENDING_TTL=300
+GLPI_DEFAULT_FOLLOWUP_PRIVATE=false
+
+MCP_SERVER_NAME=glpia
+MCP_TRANSPORT=${CFG_TRANSPORT}
+MCP_HTTP_HOST=${CFG_HTTP_HOST}
+MCP_HTTP_PORT=${CFG_HTTP_PORT}
+MCP_HTTP_ENDPOINT=${CFG_HTTP_ENDPOINT}
+MCP_HTTP_STATELESS=false
+MCP_AUTH_TOKEN=${CFG_AUTH_TOKEN}
+MCP_MAX_SCOPES=200
+MCP_ENABLED_TOOL_GROUPS=${CFG_TOOL_GROUPS}
+MCP_DISABLED_TOOLS=
+MCP_EXPOSE_RESOURCES=true
+
+GLPI_DATA_DIR=${CFG_DATA_DIR}
+GLPI_EVENT_POLL_INTERVAL=${CFG_POLL_INTERVAL}
+GLPI_EVENT_LOOKBACK=60
+GLPI_EVENT_POLL_LIMIT=200
+GLPI_EVENT_PRUNE_DAYS=7
+LOG_LEVEL=info
+EOF
+  chmod 600 .env
+  ok "Configuration écrite dans $SCRIPT_DIR/.env (permissions 600)"
+}
+
+# 6. Vérification post-installation
+verify_install() {
+  if [[ "$SKIP_CHECK" == "true" ]]; then
+    return
+  fi
+  info "Vérification de la configuration effective (--print-config)..."
+  node "$SCRIPT_DIR/dist/index.js" --print-config
+  ok "GLPIA est installé et prêt."
+}
+
+print_usage_snippets() {
+  echo
+  info "Exemples de démarrage :"
+  if [[ "$CFG_TRANSPORT" == "httpStream" ]]; then
+    echo "  Démarrer le serveur HTTP :  npm run start:http"
+    echo "  Endpoint MCP             :  http://${CFG_HTTP_HOST}:${CFG_HTTP_PORT}${CFG_HTTP_ENDPOINT}"
+  else
+    echo "  Démarrer en stdio        :  npm start"
+    echo "  Configuration MCP stdio  :"
+    cat <<EOF
+  {
+    "mcpServers": {
+      "glpia": {
+        "command": "node",
+        "args": ["${SCRIPT_DIR}/dist/index.js"]
+      }
+    }
+  }
+EOF
+  fi
+}
+
+check_node
+setup_ca
+setup_npmrc
+install_and_build
+configure_env
+verify_install
+print_usage_snippets

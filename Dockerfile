@@ -1,7 +1,16 @@
 # syntax=docker/dockerfile:1
 FROM node:22-alpine AS builder
 WORKDIR /app
-COPY package.json package-lock.json ./
+
+# Support optionnel d'une CA interne (ex. Forgejo privé hébergeant @pablo/glpi-api)
+ARG FORGEJO_CA_CERT=""
+RUN if [ -n "$FORGEJO_CA_CERT" ]; then \
+      printf "%s\n" "$FORGEJO_CA_CERT" > /usr/local/share/ca-certificates/forgejo.crt && \
+      update-ca-certificates; \
+    fi
+ENV NODE_EXTRA_CA_CERTS=/etc/ssl/certs/ca-certificates.crt
+
+COPY package.json package-lock.json .npmrc ./
 RUN npm ci --no-audit --no-fund
 COPY tsconfig.json ./
 COPY src ./src

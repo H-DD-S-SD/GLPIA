@@ -63,7 +63,7 @@ const MODES = {
 
 // ---------- pilote MCP ----------
 function startServer(extraEnv) {
-  const env = { ...process.env, ...extraEnv, GLPI_EVENT_POLL_INTERVAL: "0", LOG_LEVEL: "error" };
+  const env = { ...process.env, ...extraEnv, GLPI_READONLY: "false", GLPI_EVENT_POLL_INTERVAL: "0", LOG_LEVEL: "error" };
   const child = spawn(process.execPath, [join(root, "dist", "index.js")], { env, stdio: ["pipe", "pipe", "pipe"] });
   const pending = new Map();
   let seq = 0;
@@ -177,8 +177,8 @@ async function runMode(key) {
     child.stdin.write(JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }) + "\n");
 
     await step("lecture : glpi_search_tickets", async () => {
-      const rows = await call("glpi_search_tickets", { limit: 3 });
-      return `${rows.length} ticket(s) lus`;
+      const res = await call("glpi_search_tickets", { limit: 3 });
+      return `${res.tickets?.length ?? 0} ticket(s) lus`;
     });
 
     await step("écriture : création de ticket (plan + confirm)", async () => {
@@ -188,9 +188,9 @@ async function runMode(key) {
         type: "incident",
         urgency: 3,
       });
-      if (plan.status !== "pending_approval" || !plan.action_id) throw new Error(`plan inattendu : ${JSON.stringify(plan).slice(0, 160)}`);
-      const done = await call("glpi_confirm_action", { action_id: plan.action_id });
-      const id = Array.isArray(done.result) ? done.result[0]?.id : done.result?.id;
+      if (plan.status !== "pending_confirmation" || !plan.pending_id) throw new Error(`plan inattendu : ${JSON.stringify(plan).slice(0, 160)}`);
+      const done = await call("glpi_confirm_action", { pending_id: plan.pending_id });
+      const id = Array.isArray(done.glpi_result) ? done.glpi_result[0]?.id : done.glpi_result?.id;
       if (!id) throw new Error(`pas d'id de ticket : ${JSON.stringify(done).slice(0, 160)}`);
       ticketId = Number(id);
       return `ticket #${ticketId}`;
@@ -203,9 +203,9 @@ async function runMode(key) {
         content: `${STAMP} suivi PUBLIC de test : visible du demandeur.`,
         is_private: false,
       });
-      if (!plan.action_id) throw new Error("pas d'action_id");
-      const done = await call("glpi_confirm_action", { action_id: plan.action_id });
-      const id = Array.isArray(done.result) ? done.result[0]?.id : done.result?.id;
+      if (!plan.pending_id) throw new Error("pas de pending_id");
+      const done = await call("glpi_confirm_action", { pending_id: plan.pending_id });
+      const id = Array.isArray(done.glpi_result) ? done.glpi_result[0]?.id : done.glpi_result?.id;
       return `suivi #${id ?? "?"}`;
     });
 
@@ -217,39 +217,39 @@ async function runMode(key) {
         is_private: true,
       });
       if (!/note priv/i.test(plan.detail ?? "")) throw new Error(`le résumé ne signale pas la note privée : ${(plan.detail ?? "").slice(0, 120)}`);
-      const done = await call("glpi_confirm_action", { action_id: plan.action_id });
-      const id = Array.isArray(done.result) ? done.result[0]?.id : done.result?.id;
+      const done = await call("glpi_confirm_action", { pending_id: plan.pending_id });
+      const id = Array.isArray(done.glpi_result) ? done.glpi_result[0]?.id : done.glpi_result?.id;
       return `note privée #${id ?? "?"}`;
     });
 
     await step("écriture : affectation technicien (plan + confirm)", async () => {
       if (!ticketId) throw new Error("pas de ticket de test");
-      const plan = await call("glpi_assign_ticket_plan", { ticket_id: ticketId, users_id: [2], type: "assignee" });
-      if (!plan.action_id) throw new Error("pas d'action_id");
-      await call("glpi_confirm_action", { action_id: plan.action_id });
+      const plan = await call("glpi_assign_ticket_plan", { ticket_id: ticketId, users_id: [2], role: "assignee" });
+      if (!plan.pending_id) throw new Error("pas de pending_id");
+      await call("glpi_confirm_action", { pending_id: plan.pending_id });
       return "assignation envoyée";
     });
 
     await step("relecture : timeline (note privée étiquetée, suivi public présent)", async () => {
       if (!ticketId) throw new Error("pas de ticket de test");
-      const tl = await call("glpi_get_ticket_timeline", { id: ticketId });
+      const res = await call("glpi_get_ticket_timeline", { ticket_id: ticketId });
+      const tl = res.timeline ?? [];
       const fups = tl.filter((x) => x.kind === "followup");
-      const priv = fups.filter((x) => Number(x.is_private) === 1);
-      const pub = fups.filter((x) => Number(x.is_private) !== 1);
+      const priv = fups.filter((x) => Boolean(x.is_private));
+      const pub = fups.filter((x) => !x.is_private);
       if (pub.length < 1) throw new Error("le suivi public est absent de la timeline");
       if (priv.length < 1) throw new Error("la note privée est absente de la timeline");
-      const heading = priv[0].heading;
-      if (heading !== "Note privée") throw new Error(`note privée mal étiquetée : "${heading}"`);
-      return `${fups.length} suivi(s), dont ${priv.length} privé(s) étiqueté(s) « ${heading} »`;
+      return `${fups.length} suivi(s), dont ${priv.length} privé(s)`;
     });
 
     await step("relecture : la note privée est bien marquée privée côté GLPI", async () => {
       if (!ticketId) throw new Error("pas de ticket de test");
-      const rows = await call("glpi_get_ticket_followups", { id: ticketId });
-      const priv = rows.filter((r) => Number(r.is_private) === 1);
+      const res = await call("glpi_get_ticket_followups", { ticket_id: ticketId });
+      const rows = res.followups ?? [];
+      const priv = rows.filter((r) => Boolean(r.is_private));
       if (priv.length !== 1) throw new Error(`attendu 1 suivi privé, trouvé ${priv.length}`);
       if (!String(priv[0].content).includes("note privee de test")) throw new Error("contenu de la note privée inattendu");
-      return "is_private=1 conformé";
+      return "is_private=true confirmé";
     });
   } finally {
     if (ticketId) {

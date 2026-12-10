@@ -1,0 +1,35 @@
+name: ci
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Source
+        run: |
+          git init -q .
+          git fetch -q --depth 1 "https://oauth2:${{ github.token }}@forgejo.home.lab/${{ github.repository }}.git" "${{ github.sha }}"
+          git checkout -q FETCH_HEAD
+      - name: Dépendances
+        run: |
+          export PATH="/opt/node22/bin:$PATH"
+          export NODE_EXTRA_CA_CERTS=/etc/ssl/certs/ca-certificates.crt
+          npm ci --no-audit --no-fund
+      - name: Typage & Build
+        run: |
+          export PATH="/opt/node22/bin:$PATH"
+          npm run typecheck
+          npm run build
+      - name: Tests unitaires
+        run: |
+          export PATH="/opt/node22/bin:$PATH"
+          npm test
+      - name: Tests smoke, intégration et HTTP
+        run: |
+          export PATH="/opt/node22/bin:$PATH"
+          npm run smoke
+          npm run test:integration
+          npm run test:http

@@ -49,7 +49,7 @@ const MODES = {
 
 // ---------- pilote MCP (stdio JSON-RPC) ----------
 function startServer(extraEnv) {
-  const env = { ...process.env, ...extraEnv, GLPI_EVENT_POLL_INTERVAL: "0", LOG_LEVEL: "error" };
+  const env = { ...process.env, ...extraEnv, GLPI_READONLY: "false", GLPI_EVENT_POLL_INTERVAL: "0", LOG_LEVEL: "error" };
   const child = spawn(process.execPath, [join(root, "dist", "index.js")], { env, stdio: ["pipe", "pipe", "pipe"] });
   const pending = new Map();
   let seq = 0;
@@ -121,11 +121,11 @@ async function runMode(key) {
     }
     child.stdin.write(JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }) + "\n");
 
-    // ---- les 26 outils doivent être présents ----
+    // ---- les 31 outils doivent être présents ----
     const tl = await send("tools/list", {});
     const names = (tl.tools ?? []).map((t) => t.name).sort();
     await step(`inventaire : ${names.length} outils exposés`, async () => {
-      if (names.length !== 26) throw new Error(`attendu 26, trouvé ${names.length}`);
+      if (names.length !== 31) throw new Error(`attendu 31, trouvé ${names.length}`);
       return names.join(", ");
     });
 
@@ -139,96 +139,91 @@ async function runMode(key) {
     });
     await step("LECTURE glpi_search_tickets", async () => {
       const rows = await call("glpi_search_tickets", { limit: 3 });
-      const arr = Array.isArray(rows) ? rows : rows.data;
+      const arr = rows.tickets ?? [];
       if (!Array.isArray(arr)) throw new Error("réponse non tableau");
       return `${arr.length} ligne(s)`;
     });
     await step("LECTURE glpi_search_users", async () => {
       const rows = await call("glpi_search_users", { query: "savouret", limit: 5 });
-      const arr = Array.isArray(rows) ? rows : rows.data;
+      const arr = rows.users ?? [];
       if (!Array.isArray(arr) || arr.length === 0) throw new Error("aucun utilisateur 'savouret'");
       return `${arr.length} utilisateur(s)`;
     });
     await step("LECTURE glpi_get_user", async () => {
-      const u = await call("glpi_get_user", { id: 7 });
-      if (!u || !u.name) throw new Error("fiche vide");
-      return `id=7 login=${u.name} auths_id_name=${u.auths_id_name ?? "-"} user_dn=${u.user_dn ?? "-"}`;
+      const u = await call("glpi_get_user", { user_id: 7 });
+      if (!u || !u.login) throw new Error("fiche vide");
+      return `id=7 login=${u.login} full_name=${u.full_name ?? "-"}`;
     });
     await step("LECTURE glpi_search_entities", async () => {
       const r = await call("glpi_search_entities", { limit: 5 });
-      const arr = Array.isArray(r) ? r : r.data;
+      const arr = r.entities ?? [];
       if (!Array.isArray(arr)) throw new Error("réponse non tableau");
       return `${arr.length} entité(s)`;
     });
     await step("LECTURE glpi_search_groups", async () => {
       const r = await call("glpi_search_groups", { limit: 5 });
-      const arr = Array.isArray(r) ? r : r.data;
+      const arr = r.groups ?? [];
       if (!Array.isArray(arr)) throw new Error("réponse non tableau");
       return `${arr.length} groupe(s)`;
     });
     await step("LECTURE glpi_search_categories", async () => {
       const r = await call("glpi_search_categories", { limit: 5 });
-      const arr = Array.isArray(r) ? r : r.data;
+      const arr = r.categories ?? [];
       if (!Array.isArray(arr)) throw new Error("réponse non tableau");
       return `${arr.length} catégorie(s)`;
     });
     await step("LECTURE glpi_search_assets (Computer)", async () => {
       const r = await call("glpi_search_assets", { itemtype: "Computer", limit: 5 });
-      const arr = Array.isArray(r) ? r : r.data;
+      const arr = r.assets ?? [];
       if (!Array.isArray(arr)) throw new Error("réponse non tableau");
       return `${arr.length} poste(s)`;
     });
     await step("LECTURE glpi_get_asset_info", async () => {
-      // on prend un poste réel renvoyé par search_assets, sinon on signale
       const r = await call("glpi_search_assets", { itemtype: "Computer", limit: 1 });
-      const arr = Array.isArray(r) ? r : r.data;
-      const first = arr[0];
-      const key = first?.name ?? first?.["1"] ?? first?.serial ?? first?.["5"];
+      const first = (r.assets ?? [])[0];
+      const key = first?.name ?? first?.serial;
       if (!key) return "aucun poste sur l'instance — test non applicable";
       const info = await call("glpi_get_asset_info", { query: String(key) });
       if (!info || !info.computer) throw new Error("fiche poste vide");
-      return `poste ${key} résolu (user=${info.user?.name ?? "-"})`;
+      return `poste ${key} résolu (user=${info.user?.full_name ?? "-"})`;
     });
     await step("LECTURE glpi_get_user_consumables", async () => {
       const r = await call("glpi_get_user_consumables", { user_id: 7, include_devices: true });
       if (r === undefined || r === null) throw new Error("réponse vide");
-      const n = Array.isArray(r) ? r.length : (r.consumables?.length ?? 0);
+      const n = r.consumables?.length ?? 0;
       return `${n} consommable(s) donné(s)`;
     });
     await step("LECTURE glpi_pending_actions", async () => {
       const r = await call("glpi_pending_actions", {});
-      if (!Array.isArray(r)) throw new Error("réponse non tableau");
-      return `${r.length} action(s) en attente`;
+      if (!Array.isArray(r.pending)) throw new Error("réponse non tableau");
+      return `${r.pending.length} action(s) en attente`;
     });
     await step("LECTURE glpi_events_pending", async () => {
       const r = await call("glpi_events_pending", { limit: 10 });
-      if (!Array.isArray(r)) throw new Error("réponse non tableau");
-      return `${r.length} événement(s)`;
+      if (!Array.isArray(r.events)) throw new Error("réponse non tableau");
+      return `${r.events.length} événement(s)`;
     });
 
     // ================= ÉCRITURE : CRÉATION =================
     await step("ECRITURE glpi_create_ticket_plan (plan)", async () => {
       const plan = await call("glpi_create_ticket_plan", { name: `${STAMP} ticket complet`, content: "Test exhaustif GLPIA — sera purgé.", type: "incident", urgency: 3, priority: 3 });
-      if (plan.status !== "pending_approval" || !plan.action_id) throw new Error(`plan inattendu : ${JSON.stringify(plan).slice(0, 140)}`);
-      return `action_id présent, statut=${plan.status}`;
+      if (plan.status !== "pending_confirmation" || !plan.pending_id) throw new Error(`plan inattendu : ${JSON.stringify(plan).slice(0, 140)}`);
+      await call("glpi_cancel_action", { pending_id: plan.pending_id });
+      return `pending_id présent, statut=${plan.status}`;
     });
-    // on récupère l'action_id : on rejoue proprement le plan pour le garder en variable
-    let createActionId = null;
     await step("ECRITURE glpi_create_ticket_plan -> glpi_confirm_action", async () => {
       const plan = await call("glpi_create_ticket_plan", { name: `${STAMP} ticket complet`, content: "Test exhaustif GLPIA — sera purgé.", type: "incident", urgency: 3 });
-      createActionId = plan.action_id;
-      const done = await call("glpi_confirm_action", { action_id: plan.action_id });
-      const id = Array.isArray(done.result) ? done.result[0]?.id : done.result?.id;
+      const done = await call("glpi_confirm_action", { pending_id: plan.pending_id });
+      const id = Array.isArray(done.glpi_result) ? done.glpi_result[0]?.id : done.glpi_result?.id;
       if (!id) throw new Error(`pas d'id : ${JSON.stringify(done).slice(0, 140)}`);
       ticketId = Number(id);
       return `ticket #${ticketId} créé`;
     });
-    // on annule l'action de la première étape pour tester cancel proprement
     await step("ECRITURE glpi_cancel_action (annule une action planifiée)", async () => {
       const plan = await call("glpi_create_ticket_plan", { name: `${STAMP} à annuler`, content: "Ne doit jamais exister." });
-      const r = await call("glpi_cancel_action", { action_id: plan.action_id });
+      const r = await call("glpi_cancel_action", { pending_id: plan.pending_id });
       if (!r.cancelled) throw new Error("annulation non confirmée");
-      const confirm = await call("glpi_confirm_action", { action_id: plan.action_id }).then(() => "ERREUR: confirmée alors qu'annulée").catch((e) => "refusée comme attendu");
+      const confirm = await call("glpi_confirm_action", { pending_id: plan.pending_id }).then(() => "ERREUR: confirmée alors qu'annulée").catch(() => "refusée comme attendu");
       return `annulée, puis confirm ${confirm}`;
     });
 
@@ -236,105 +231,111 @@ async function runMode(key) {
     await step("ECRITURE glpi_add_followup_plan (suivi public)", async () => {
       if (!ticketId) throw new Error("pas de ticket");
       const plan = await call("glpi_add_followup_plan", { ticket_id: ticketId, content: `${STAMP} suivi public`, is_private: false });
-      if (!plan.action_id) throw new Error("pas d'action_id");
-      const done = await call("glpi_confirm_action", { action_id: plan.action_id });
-      const id = Array.isArray(done.result) ? done.result[0]?.id : done.result?.id;
+      if (!plan.pending_id) throw new Error("pas de pending_id");
+      const done = await call("glpi_confirm_action", { pending_id: plan.pending_id });
+      const id = Array.isArray(done.glpi_result) ? done.glpi_result[0]?.id : done.glpi_result?.id;
       return `suivi #${id ?? "?"}`;
     });
     await step("ECRITURE glpi_add_followup_plan (note PRIVÉE)", async () => {
       if (!ticketId) throw new Error("pas de ticket");
       const plan = await call("glpi_add_followup_plan", { ticket_id: ticketId, content: `${STAMP} note privee`, is_private: true });
       if (!/note priv/i.test(plan.detail ?? "")) throw new Error(`résumé ne signale pas la note privée : ${(plan.detail ?? "").slice(0, 110)}`);
-      const done = await call("glpi_confirm_action", { action_id: plan.action_id });
-      const id = Array.isArray(done.result) ? done.result[0]?.id : done.result?.id;
+      const done = await call("glpi_confirm_action", { pending_id: plan.pending_id });
+      const id = Array.isArray(done.glpi_result) ? done.glpi_result[0]?.id : done.glpi_result?.id;
       return `note privée #${id ?? "?"}`;
     });
 
     // ================= ECRITURE : AFFECTATION =================
     await step("ECRITURE glpi_assign_ticket_plan (technicien)", async () => {
       if (!ticketId) throw new Error("pas de ticket");
-      const plan = await call("glpi_assign_ticket_plan", { ticket_id: ticketId, users_id: [2], type: "assignee" });
-      if (!plan.action_id) throw new Error("pas d'action_id");
-      await call("glpi_confirm_action", { action_id: plan.action_id });
-      const t = await call("glpi_get_ticket", { id: ticketId });
-      if (Number(t.status) < 2) throw new Error(`statut non passé à Affecté : ${t.status}`);
-      return `assigné, statut=${t.status}`;
+      const plan = await call("glpi_assign_ticket_plan", { ticket_id: ticketId, users_id: [2], role: "assignee" });
+      if (!plan.pending_id) throw new Error("pas de pending_id");
+      await call("glpi_confirm_action", { pending_id: plan.pending_id });
+      const t = await call("glpi_get_ticket", { ticket_id: ticketId });
+      if (Number(t.status?.id) < 2) throw new Error(`statut non passé à Affecté : ${t.status?.label}`);
+      return `assigné, statut=${t.status?.label}`;
     });
 
     // ================= ECRITURE : MISE À JOUR =================
     await step("ECRITURE glpi_update_ticket_plan (priorité 5)", async () => {
       if (!ticketId) throw new Error("pas de ticket");
-      const plan = await call("glpi_update_ticket_plan", { id: ticketId, fields: { priority: 5 } });
-      if (!plan.action_id) throw new Error("pas d'action_id");
+      const plan = await call("glpi_update_ticket_plan", { ticket_id: ticketId, priority: 5 });
+      if (!plan.pending_id) throw new Error("pas de pending_id");
       if (!/priorit/i.test(plan.detail ?? "")) throw new Error(`diff sans libellé de priorité : ${(plan.detail ?? "").slice(0, 110)}`);
-      await call("glpi_confirm_action", { action_id: plan.action_id });
-      const t = await call("glpi_get_ticket", { id: ticketId });
-      if (Number(t.priority) !== 5) throw new Error(`priorité non appliquée : ${t.priority}`);
+      await call("glpi_confirm_action", { pending_id: plan.pending_id });
+      const t = await call("glpi_get_ticket", { ticket_id: ticketId });
+      if (Number(t.priority?.id) !== 5) throw new Error(`priorité non appliquée : ${t.priority?.label}`);
       return `priorité=5 confirmée`;
     });
 
     // ================= ECRITURE : SOLUTION =================
     await step("ECRITURE glpi_add_solution_plan (résolution)", async () => {
       if (!ticketId) throw new Error("pas de ticket");
-      const plan = await call("glpi_add_solution_plan", { ticket_id: ticketId, content: `${STAMP} solution de test`, status: "solved" });
-      if (!plan.action_id) throw new Error("pas d'action_id");
-      await call("glpi_confirm_action", { action_id: plan.action_id });
-      const t = await call("glpi_get_ticket", { id: ticketId });
-      if (Number(t.status) !== 5) throw new Error(`statut non passé à Résolu : ${t.status}`);
-      return `résolu, statut=${t.status}`;
+      const plan = await call("glpi_add_solution_plan", { ticket_id: ticketId, content: `${STAMP} solution de test` });
+      if (!plan.pending_id) throw new Error("pas de pending_id");
+      await call("glpi_confirm_action", { pending_id: plan.pending_id });
+      const t = await call("glpi_get_ticket", { ticket_id: ticketId });
+      if (Number(t.status?.id) !== 5) throw new Error(`statut non passé à Résolu : ${t.status?.label}`);
+      return `résolu, statut=${t.status?.label}`;
     });
 
     // ================= RELECTURES =================
     await step("LECTURE glpi_get_ticket (détail)", async () => {
       if (!ticketId) throw new Error("pas de ticket");
-      const t = await call("glpi_get_ticket", { id: ticketId });
-      if (!t || !t.name) throw new Error("détail vide");
-      return `#${ticketId} statut=${t.status} priorité=${t.priority}`;
+      const t = await call("glpi_get_ticket", { ticket_id: ticketId });
+      if (!t || !t.title) throw new Error("détail vide");
+      return `#${ticketId} statut=${t.status?.label} priorité=${t.priority?.label}`;
     });
     await step("LECTURE glpi_get_ticket_timeline", async () => {
       if (!ticketId) throw new Error("pas de ticket");
-      const tl = await call("glpi_get_ticket_timeline", { id: ticketId });
-      if (!Array.isArray(tl)) throw new Error("réponse non tableau");
+      const res = await call("glpi_get_ticket_timeline", { ticket_id: ticketId });
+      const tl = res.timeline ?? [];
       const fups = tl.filter((x) => x.kind === "followup");
-      const priv = fups.filter((x) => Number(x.is_private) === 1);
+      const priv = fups.filter((x) => Boolean(x.is_private));
       if (fups.length < 2) throw new Error(`suivis attendus >=2, trouvé ${fups.length}`);
       if (priv.length < 1) throw new Error("note privée absente");
       return `${tl.length} élément(s), ${fups.length} suivi(s) dont ${priv.length} privé(s)`;
     });
     await step("LECTURE glpi_get_ticket_followups", async () => {
       if (!ticketId) throw new Error("pas de ticket");
-      const rows = await call("glpi_get_ticket_followups", { id: ticketId });
-      const priv = rows.filter((r) => Number(r.is_private) === 1);
+      const res = await call("glpi_get_ticket_followups", { ticket_id: ticketId });
+      const rows = res.followups ?? [];
+      const priv = rows.filter((r) => Boolean(r.is_private));
       if (priv.length !== 1) throw new Error(`attendu 1 privé, trouvé ${priv.length}`);
       return `${rows.length} suivi(s), 1 privé`;
     });
     await step("LECTURE glpi_get_ticket_solutions", async () => {
       if (!ticketId) throw new Error("pas de ticket");
-      const rows = await call("glpi_get_ticket_solutions", { id: ticketId });
+      const res = await call("glpi_get_ticket_solutions", { ticket_id: ticketId });
+      const rows = res.solutions ?? [];
       if (!Array.isArray(rows) || rows.length < 1) throw new Error("solution absente");
       return `${rows.length} solution(s)`;
     });
     await step("LECTURE glpi_get_ticket_tasks", async () => {
       if (!ticketId) throw new Error("pas de ticket");
-      const rows = await call("glpi_get_ticket_tasks", { id: ticketId });
+      const res = await call("glpi_get_ticket_tasks", { ticket_id: ticketId });
+      const rows = res.tasks ?? [];
       if (!Array.isArray(rows)) throw new Error("réponse non tableau");
       return `${rows.length} tâche(s)`;
     });
     await step("LECTURE glpi_get_ticket_history", async () => {
       if (!ticketId) throw new Error("pas de ticket");
-      const rows = await call("glpi_get_ticket_history", { id: ticketId });
+      const res = await call("glpi_get_ticket_history", { ticket_id: ticketId });
+      const rows = res.history ?? [];
       if (!Array.isArray(rows) || rows.length < 1) throw new Error("historique vide");
       return `${rows.length} entrée(s)`;
     });
 
     // ================= EVENEMENTS =================
     await step("EVENEMENTS glpi_events_pending + consume", async () => {
-      const before = await call("glpi_events_pending", { limit: 20 });
+      const beforeRes = await call("glpi_events_pending", { limit: 20 });
+      const before = beforeRes.events ?? [];
       const ids = before.map((e) => e.id).filter((x) => x !== undefined);
       if (ids.length === 0) return "aucun événement à consommer";
       const r = await call("glpi_events_consume", { ids: ids.slice(0, 10) });
       if (typeof r.consumed !== "number") throw new Error(`réponse consume inattendue : ${JSON.stringify(r).slice(0, 110)}`);
-      const after = await call("glpi_events_pending", { limit: 20 });
+      const afterRes = await call("glpi_events_pending", { limit: 20 });
+      const after = afterRes.events ?? [];
       if (after.length >= before.length) throw new Error(`non consommés : avant=${before.length} après=${after.length}`);
       return `${before.length} -> ${after.length} après consommation de ${r.consumed}`;
     });
