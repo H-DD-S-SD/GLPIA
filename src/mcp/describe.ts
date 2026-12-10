@@ -1,6 +1,9 @@
-import type { GlpiService } from "../service/service.js";
-import type { TicketRef } from "../glpi/types.js";
-import { TicketUserType } from "../glpi/types.js";
+import {
+  TicketUserType,
+  type GlpiService,
+  type NamedRef,
+  type NormalizedTicket,
+} from "@pablo/glpi-api";
 
 export interface ChangeLine {
   field: string;
@@ -10,8 +13,7 @@ export interface ChangeLine {
 
 /**
  * Rend un libellé lisible pour une valeur de champ (ex. `itilcategories_id: 7`
- * → « Application(s) constructeur > DBS »). Retourne null si le champ/valeur
- * n'est pas résolvable : l'appelant garde alors la valeur brute.
+ * → « Application(s) constructeur > DBS »).
  */
 export type ValueLabeler = (field: string, value: unknown) => string | null;
 
@@ -21,19 +23,22 @@ export type AssignmentLabeler = (
   ids: number[] | number | null | undefined,
 ) => string;
 
+function formatRefs(refs: NamedRef[]): string {
+  if (!refs.length) return "Aucun";
+  return refs.map((r) => (r.id !== null ? `${r.name} (#${r.id})` : r.name)).join(", ");
+}
+
 /**
  * Construit la description lisible (ancien → nouveau) d'une modification de
- * ticket, destinée à la boîte de confirmation. Ne requiert aucun appel GLPI
- * autre que la lecture du ticket courant (pour l'« avant »).
+ * ticket, destinée à la confirmation avant exécution.
  */
 export async function describeTicketChange(
   service: GlpiService,
-  current: TicketRef,
+  current: NormalizedTicket,
   updates: Record<string, unknown>,
   valueLabel?: ValueLabeler,
 ): Promise<{ lines: ChangeLine[]; summary: string }> {
   const lines: ChangeLine[] = [];
-  /** Valeur affichée : libellé résolu si disponible, sinon valeur brute. */
   const show = (field: string, value: unknown): string => {
     if (value === undefined || value === null) return "—";
     return valueLabel?.(field, value) ?? String(value);
@@ -42,110 +47,202 @@ export async function describeTicketChange(
   if ("status" in updates) {
     lines.push({
       field: "Statut",
-      from: service.statusLabel(current.status),
-      to: service.statusLabel(updates.status),
+      from: current.status.label,
+      to: service.statusLabel(updates["status"]),
     });
   }
   if ("priority" in updates) {
     lines.push({
       field: "Priorité",
-      from: service.priorityLabel(current.priority),
-      to: service.priorityLabel(updates.priority),
+      from: current.priority.label,
+      to: service.priorityLabel(updates["priority"]),
     });
   }
   if ("urgency" in updates) {
     lines.push({
       field: "Urgence",
-      from: service.urgencyLabel(current.urgency),
-      to: service.urgencyLabel(updates.urgency),
+      from: current.urgency.label,
+      to: service.urgencyLabel(updates["urgency"]),
     });
   }
   if ("impact" in updates) {
     lines.push({
       field: "Impact",
-      from: service.impactLabel(current.impact),
-      to: service.impactLabel(updates.impact),
+      from: current.impact.label,
+      to: service.impactLabel(updates["impact"]),
     });
   }
   if ("type" in updates) {
     lines.push({
       field: "Type",
-      from: service.typeLabel(current.type),
-      to: service.typeLabel(updates.type),
+      from: current.type.label,
+      to: service.typeLabel(updates["type"]),
     });
   }
   if ("name" in updates) {
-    lines.push({ field: "Titre", from: String(current.name ?? "—"), to: String(updates.name) });
+    lines.push({
+      field: "Titre",
+      from: current.title || "—",
+      to: String(updates["name"]),
+    });
   }
   if ("content" in updates) {
-    lines.push({ field: "Description", from: "—", to: String(updates.content).slice(0, 120) });
+    lines.push({
+      field: "Description",
+      from: current.content ? `${current.content.slice(0, 80)}${current.content.length > 80 ? "…" : ""}` : "—",
+      to: String(updates["content"]).slice(0, 120),
+    });
   }
   if ("itilcategories_id" in updates) {
     lines.push({
       field: "Catégorie",
-      from: show("itilcategories_id", current.itilcategories_id),
-      to: show("itilcategories_id", updates.itilcategories_id),
+      from: current.category ? `${current.category.name} (#${current.category.id})` : "Aucune",
+      to: show("itilcategories_id", updates["itilcategories_id"]),
     });
   }
+  const known = new Set([
+    "status",
+    "priority",
+    "urgency",
+    "impact",
+    "type",
+    "name",
+    "content",
+    "itilcategories_id",
+  ]);
   for (const k of Object.keys(updates)) {
-    if (!["status", "priority", "urgency", "impact", "type", "name", "content", "itilcategories_id"].includes(k)) {
+    if (!known.has(k)) {
       lines.push({
         field: k,
-        from: show(k, current[k]),
+        from: "—",
         to: show(k, updates[k]),
       });
     }
   }
 
-  const summary = `Modifier le ticket #${current.id}${current.name ? ` — ${current.name}` : ""}`;
+  const summary = `Modifier le ticket #${current.id}${current.title ? ` — ${current.title}` : ""}`;
   return { lines, summary };
 }
 
-/** Libellé par défaut : identifiants bruts (comportement historique). */
 const rawAssignmentLabel: AssignmentLabeler = (_itemtype, ids) =>
   Array.isArray(ids) ? ids.join(", ") : ids === null || ids === undefined ? "Aucun" : String(ids);
 
-/** Décrit une assignation : liste d'utilisateurs ou de groupes. */
+/** Décrit une assignation (demandeur, technicien ou observateur ; utilisateurs et/ou groupes). */
 export function describeAssignment(
-  current: TicketRef,
-  body: { users_id?: number[]; groups_id?: number[]; type?: number },
+  current: NormalizedTicket,
+  body: { users_id?: number[]; groups_id?: number[]; type?: TicketUserType },
   label: AssignmentLabeler = rawAssignmentLabel,
 ): { lines: ChangeLine[]; summary: string } {
   const lines: ChangeLine[] = [];
-  const kind = body.type === TicketUserType.REQUESTER ? "demandeur" : "technicien(s)";
+  const roleType = body.type ?? TicketUserType.ASSIGNEE;
+  const kind =
+    roleType === TicketUserType.REQUESTER
+      ? "demandeur(s)"
+      : roleType === TicketUserType.OBSERVER
+        ? "observateur(s)"
+        : "technicien(s)";
+
+  const currentUsers =
+    roleType === TicketUserType.REQUESTER
+      ? current.requesters
+      : roleType === TicketUserType.OBSERVER
+        ? current.observers
+        : current.assignees;
+
+  const currentGroups =
+    roleType === TicketUserType.REQUESTER
+      ? current.requester_groups
+      : roleType === TicketUserType.OBSERVER
+        ? current.observer_groups
+        : current.assigned_groups;
+
   if (body.users_id?.length) {
     lines.push({
       field: `Nouveau(x) ${kind}`,
-      from: label("User", (current.users_id_assign ?? current.users_id_recipient) as number | null | undefined),
+      from: formatRefs(currentUsers),
       to: label("User", body.users_id),
     });
   }
   if (body.groups_id?.length) {
-    lines.push({ field: "Groupe(s)", from: "—", to: label("Group", body.groups_id) });
+    lines.push({
+      field: `Groupe(s) (${kind})`,
+      from: formatRefs(currentGroups),
+      to: label("Group", body.groups_id),
+    });
   }
-  return { lines, summary: `Modifier l'assignation du ticket #${current.id}` };
+  return {
+    lines,
+    summary: `Modifier l'assignation du ticket #${current.id}${current.title ? ` — ${current.title}` : ""}`,
+  };
 }
 
 /** Décrit l'ajout d'un suivi. */
-export function describeFollowup(current: TicketRef, content: string, isPrivate: boolean): ChangeLine[] {
+export function describeFollowup(
+  current: NormalizedTicket,
+  content: string,
+  isPrivate: boolean,
+): ChangeLine[] {
   return [
-    { field: "Ticket", from: "", to: `#${current.id} — ${current.name ?? ""}` },
+    { field: "Ticket", from: "", to: `#${current.id} — ${current.title}` },
     { field: "Type", from: "", to: isPrivate ? "Ajout d'une note privée" : "Ajout d'un suivi" },
     {
       field: "Visibilité",
       from: "",
-      to: isPrivate ? "privée — invisible du demandeur dans la timeline" : "publique — visible du demandeur",
+      to: isPrivate
+        ? "privée — invisible du demandeur dans la timeline"
+        : "publique — visible du demandeur",
     },
     { field: "Message", from: "", to: `"${content}"` },
   ];
 }
 
+/** Décrit l'ajout d'une tâche sur un ticket. */
+export function describeTask(
+  current: NormalizedTicket,
+  opts: {
+    content: string;
+    stateLabel: string;
+    isPrivate: boolean;
+    actionTimeSec?: number;
+    techLabel?: string | null;
+    groupLabel?: string | null;
+  },
+): ChangeLine[] {
+  const lines: ChangeLine[] = [
+    { field: "Ticket", from: "", to: `#${current.id} — ${current.title}` },
+    { field: "Type", from: "", to: opts.isPrivate ? "Tâche privée" : "Tâche publique" },
+    { field: "État", from: "", to: opts.stateLabel },
+  ];
+  if (opts.techLabel) lines.push({ field: "Technicien", from: "", to: opts.techLabel });
+  if (opts.groupLabel) lines.push({ field: "Groupe", from: "", to: opts.groupLabel });
+  if (opts.actionTimeSec && opts.actionTimeSec > 0) {
+    lines.push({ field: "Durée", from: "", to: `${opts.actionTimeSec}s` });
+  }
+  lines.push({ field: "Contenu", from: "", to: `"${opts.content}"` });
+  return lines;
+}
+
 /** Décrit l'ajout d'une solution. */
-export function describeSolution(current: TicketRef, content: string, status: number, service: GlpiService): ChangeLine[] {
+export function describeSolution(
+  current: NormalizedTicket,
+  content: string,
+  opts: { approvalStatus: number; closeTicket?: boolean },
+  service: GlpiService,
+): ChangeLine[] {
+  const targetTicketStatus = opts.closeTicket ? 6 : 5;
   return [
-    { field: "Ticket", from: "", to: `#${current.id} — ${current.name ?? ""}` },
+    { field: "Ticket", from: "", to: `#${current.id} — ${current.title}` },
     { field: "Type", from: "", to: "Ajout d'une solution" },
-    { field: "Statut après solution", from: service.statusLabel(current.status), to: service.statusLabel(status) },
+    {
+      field: "Statut du ticket",
+      from: current.status.label,
+      to: service.statusLabel(targetTicketStatus),
+    },
+    {
+      field: "Approbation solution",
+      from: "",
+      to: service.solutionStatusLabel(opts.approvalStatus),
+    },
     { field: "Solution", from: "", to: `"${content}"` },
   ];
 }
@@ -156,7 +253,7 @@ export function formatLines(lines: ChangeLine[]): string {
   const w = Math.max(...lines.map((l) => l.field.length));
   return lines
     .map((l) => {
-      const lhs = `${l.field.padEnd(w)}`;
+      const lhs = l.field.padEnd(w);
       if (!l.from) return `${lhs} : ${l.to}`;
       return `${lhs} : ${l.from} → ${l.to}`;
     })

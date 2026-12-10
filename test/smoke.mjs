@@ -75,11 +75,17 @@ try {
   log("outils : " + names.join(", "));
 
   const expected = [
+    "glpi_get_instance_info",
     "glpi_search_tickets", "glpi_get_ticket", "glpi_get_ticket_timeline",
-    "glpi_get_ticket_followups", "glpi_add_followup_plan", "glpi_update_ticket_plan",
-    "glpi_assign_ticket_plan", "glpi_confirm_action", "glpi_cancel_action",
-    "glpi_pending_actions", "glpi_events_pending", "glpi_events_consume",
-    "glpi_create_ticket_plan", "glpi_add_solution_plan", "glpi_get_ticket_history",
+    "glpi_get_ticket_followups", "glpi_get_ticket_tasks", "glpi_get_ticket_solutions",
+    "glpi_get_ticket_documents", "glpi_get_ticket_validations", "glpi_get_ticket_history",
+    "glpi_search_users", "glpi_get_user", "glpi_search_groups", "glpi_get_group",
+    "glpi_search_entities", "glpi_search_categories", "glpi_search_assets",
+    "glpi_get_computer", "glpi_get_asset_info", "glpi_get_user_consumables",
+    "glpi_events_pending", "glpi_events_consume",
+    "glpi_pending_actions", "glpi_cancel_action", "glpi_confirm_action",
+    "glpi_create_ticket_plan", "glpi_update_ticket_plan", "glpi_add_followup_plan",
+    "glpi_add_task_plan", "glpi_add_solution_plan", "glpi_assign_ticket_plan",
   ];
   const missing = expected.filter((e) => !names.includes(e));
   if (missing.length) {
@@ -91,9 +97,20 @@ try {
   // Vérifie que les outils de lecture sont marqués readOnly et pas les plan.
   const ro = new Set(tools.tools.filter((t) => t.annotations?.readOnlyHint).map((t) => t.name));
   log(`lecture (readOnlyHint) : ${ro.size} outils`);
-  const roChecks = ["glpi_search_tickets", "glpi_events_pending"];
+  const roChecks = ["glpi_search_tickets", "glpi_events_pending", "glpi_pending_actions"];
   const bad = roChecks.filter((c) => !ro.has(c));
-  log(`resources : ${(await send("resources/list")).resources?.length ?? 0}`);
+  if (bad.length) {
+    log(`readOnlyHint manquant : ${bad.join(", ")}`);
+    child.kill();
+    process.exit(1);
+  }
+  const resources = (await send("resources/list")).resources ?? [];
+  log(`resources : ${resources.length} (${resources.map((r) => r.uri).join(", ")})`);
+  if (!resources.some((r) => r.uri === "glpi://config")) {
+    log("Ressource glpi://config manquante");
+    child.kill();
+    process.exit(1);
+  }
 
   log("SMOKE TEST OK");
   clearTimeout(timeout);

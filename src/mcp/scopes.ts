@@ -1,8 +1,11 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 import type http from "node:http";
-import type { ResolvedConfig } from "../config.js";
-import { GlpiClient } from "../glpi/client.js";
-import { GlpiService } from "../service/service.js";
+import { GlpiClient, GlpiService } from "@pablo/glpi-api";
+import {
+  toGlpiClientConfig,
+  toGlpiServiceOptions,
+  type ResolvedConfig,
+} from "../config.js";
 import { ApprovalStore } from "./approval.js";
 
 export interface McpAuthSession extends Record<string, unknown> {
@@ -130,12 +133,15 @@ export function createHttpAuthenticator(
  */
 export class ScopeManager {
   private readonly scopes = new Map<string, SessionScope>();
+  private readonly maxScopes: number;
 
   constructor(
     private readonly cfg: ResolvedConfig,
     readonly defaultScope: SessionScope,
-    private readonly maxScopes = 200,
-  ) {}
+    maxScopes?: number,
+  ) {
+    this.maxScopes = Math.max(1, maxScopes ?? cfg.mcp.maxScopes);
+  }
 
   get size(): number {
     return this.scopes.size;
@@ -168,8 +174,8 @@ export class ScopeManager {
       }
     }
 
-    const client = new GlpiClient(this.cfg, { userToken: token });
-    const service = new GlpiService(client, this.cfg);
+    const client = new GlpiClient(toGlpiClientConfig(this.cfg, { userToken: token }));
+    const service = new GlpiService(client, toGlpiServiceOptions(this.cfg));
     const approval = new ApprovalStore(this.cfg.writes.pendingTtlSec);
     const created: SessionScope = { client, service, approval };
     this.scopes.set(key, created);

@@ -1,6 +1,6 @@
 // Test d'intégration : serveur MCP réel + faux serveur GLPI (HTTP).
 // Vérifie le flux de confirmation en 2 temps :
-//   1) glpi_add_followup_plan  -> pending_approval, AUCUN appel d'écriture GLPI
+//   1) glpi_add_followup_plan  -> pending_confirmation, AUCUN appel d'écriture GLPI
 //   2) glpi_confirm_action     -> l'écriture GLPI est réellement appelée
 //   3) plan puis cancel        -> aucune mutation GLPI
 import { spawn } from "node:child_process";
@@ -50,6 +50,7 @@ const child = spawn(process.execPath, [serverPath], {
     GLPI_VERSION: "10",
     GLPI_APP_TOKEN: "app",
     GLPI_USER_TOKEN: "user",
+    GLPI_READONLY: "false",
     GLPI_EVENT_POLL_INTERVAL: "0",
     LOG_LEVEL: "error",
   },
@@ -87,14 +88,17 @@ try {
   await send("initialize", { protocolVersion: "2026-07-28", capabilities: {}, clientInfo: { name: "itg", version: "1.0" } });
   child.stdin.write(JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }) + "\n");
 
-  // --- 0) Résolution des identifiants + cache de lecture ---
-  const t1 = await callTool("glpi_get_ticket", { id: 123 });
-  log("ticket : users_id_recipient=" + t1.users_id_recipient + " → " + t1.users_id_recipient_name);
-  if (t1.users_id_recipient !== 1) throw new Error("l'identifiant brut a disparu de la réponse");
-  if (t1.users_id_recipient_name !== "rdupont (Robin DUPONT)") {
-    throw new Error("identifiant utilisateur non résolu : " + t1.users_id_recipient_name);
+  // --- 0) Résolution des identifiants + normalisation LLM + cache de lecture ---
+  const t1 = await callTool("glpi_get_ticket", { ticket_id: 123 });
+  log("ticket : recipient=" + JSON.stringify(t1.recipient) + " | status=" + JSON.stringify(t1.status));
+  if (t1.recipient?.id !== 1) throw new Error("l'identifiant recipient a disparu : " + JSON.stringify(t1.recipient));
+  if (t1.recipient?.name !== "rdupont (Robin DUPONT)") {
+    throw new Error("identifiant utilisateur non résolu : " + JSON.stringify(t1.recipient));
   }
-  await callTool("glpi_get_ticket", { id: 123 }); // seconde lecture : doit venir du cache
+  if (t1.status?.id !== 3 || t1.status?.label !== "En cours") {
+    throw new Error("statut non normalisé : " + JSON.stringify(t1.status));
+  }
+  await callTool("glpi_get_ticket", { ticket_id: 123 }); // seconde lecture : doit venir du cache
   const ticketGets = hits.filter((h) => /\/apirest\.php\/Ticket\/123(\?|$)/.test(h.path)).length;
   log("GET /Ticket/123 pour 2 lectures (attendu : 1 grâce au cache) : " + ticketGets);
   if (ticketGets !== 1) throw new Error("cache de lecture inopérant (appels=" + ticketGets + ")");
@@ -102,27 +106,20 @@ try {
   // --- 1) Plan un suivi ---
   const plan = await callTool("glpi_add_followup_plan", { ticket_id: 123, content: "Bonjour, nous avons effectué les vérifications." });
   log("plan status: " + plan.status + " | summary: " + plan.summary);
-  if (plan.status !== "pending_approval" || !plan.action_id) throw new Error("plan ne produit pas pending_approval");
-  const actionId = plan.action_id;
-  const writeCallsBefore = hits.filter((h) => h.method !== "GET" && h.method !== "POST" && !h.path.includes("initSession")).length
-    + hits.filter((h) => h.method === "POST" && !h.path.endsWith("initSession")).length;
+  if (plan.status !== "pending_confirmation" || !plan.pending_id) throw new Error("plan ne produit pas pending_confirmation");
+  const pendingId = plan.pending_id;
   // À ce stade : aucune POST d'écriture GLPI (seulement GET du ticket + initSession).
   const postWrites = hits.filter((h) => h.method === "POST" && !h.path.endsWith("/initSession"));
   log("écritures GLPI après plan (doit être 0) : " + postWrites.length);
   if (postWrites.length !== 0) throw new Error("LE PLAN A DÉCLENCHÉ UNE ÉCRITURE GLPI !" + JSON.stringify(postWrites));
 
   // --- 2) Confirmer -> mutation réelle ---
-  const conf = await callTool("glpi_confirm_action", { action_id: actionId });
+  const conf = await callTool("glpi_confirm_action", { pending_id: pendingId });
   log("confirm result: " + JSON.stringify(conf));
-  const afterConf = hits.filter((h) => h.method === "POST" && !h.path.endsWith("/initSession"));
-  // note: notre header Session-Token est en header, pas body ; mais addFollowup → POST ITILFollowup.
   const fupPost = hits.find((h) => h.method === "POST" && h.path.endsWith("/ITILFollowup"));
   if (!fupPost) throw new Error("AUCUNE écriture GLPI après confirmation !");
   const sentBody = JSON.parse(fupPost.body || "{}");
   log("suivi envoyé à GLPI : " + JSON.stringify(sentBody));
-  // GLPI n'accepte que le corps enveloppé dans `input` (un tableau nu rend
-  // HTTP 400 ERROR_BAD_ARRAY) : le contrat réel est vérifié ici, pas seulement
-  // le contenu.
   if (!Array.isArray(sentBody.input)) throw new Error("le corps envoyé à GLPI n'est pas enveloppé dans input : " + JSON.stringify(sentBody));
   if (!String(sentBody.input[0].content).includes("vérifications")) throw new Error("contenu du suivi incorrect");
   if (sentBody.input[0].is_private !== false) throw new Error("is_private attendu à false");
@@ -132,7 +129,7 @@ try {
 
   // --- 3) plan + cancel -> aucune mutation ---
   const plan2 = await callTool("glpi_add_followup_plan", { ticket_id: 123, content: "À annuler" });
-  const cancel = await callTool("glpi_cancel_action", { action_id: plan2.action_id });
+  const cancel = await callTool("glpi_cancel_action", { pending_id: plan2.pending_id });
   log("cancel: " + JSON.stringify(cancel));
   const fupPosts = hits.filter((h) => h.method === "POST" && h.path.endsWith("/ITILFollowup")).length;
   if (fupPosts !== 1) throw new Error("cancel n'a pas empêché l'écriture (count=" + fupPosts + ")");

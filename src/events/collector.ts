@@ -1,42 +1,35 @@
-import type { GlpiService } from "../service/service.js";
-import type { EventStore, GlpiEvent } from "./store.js";
+import type { GlpiService } from "@pablo/glpi-api";
+import type { EventStore, GlpiEvent, StoredEvent } from "./store.js";
 
 export interface EventCollectorOptions {
   lookbackSec: number;
+  pollLimit?: number;
   onError?: (err: unknown) => void;
   /** Appelé après chaque passe avec les événements réellement nouveaux. */
-  onInsert?: (events: StoredEventLike[]) => void;
+  onInsert?: (events: StoredEvent[]) => void;
 }
 
 /**
- * Collecteur d'événements GLPI par POLLING.
- *
- * Stratégie : interroger les tickets dont `date_mod` est postérieure au
- * curseur (moins un chevauchement glissant pour tolérer les écritures
- * simultanées), puis extraire les événements « fins » :
- *   - ticket.modified  : champs courants (statut, priorité, ...)
- *   - followup.added   : nouveaux suivis
- *   - solution.added   : nouvelles solutions
- * Chaque événement reçoit une empreinte et passe dans l'EventStore (dédup).
- * Le curseur (max date_mod vu) est persistant.
- *
- * C'est une brique remplaçable : on pourra la brancher plus tard sur le
- * Webhook natif GLPI 11 sans toucher au store ni à l'injection (même format
- * d'événement, même déduplication).
+ * Normalise une date GLPI ("2026-09-28 17:03:55", heure locale serveur)
+ * en ISO UTC pour comparer de façon fiable avec `new Date().toISOString()`.
  */
-/** Normalise une date GLPI ("2026-09-28 17:03:55", déjà heure locale serveur)
- * en ISO UTC pour comparer avec new Date().toISOString(). */
-export function glpiDateToIso(glpi: string): string {
+export function glpiDateToIso(glpi: string | null | undefined): string {
   if (!glpi) return "";
-  // GLPI renvoie "YYYY-MM-DD HH:MM:SS" en heure LOCALE du serveur GLPI
-  // (ici Europe/Paris, même fuseau que ce serveur MCP). On parse donc en
-  // local, pas en UTC : new Date("2026-09-28 17:06:25") = heure locale.
   const m = /^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2})/.exec(glpi);
   if (!m) return glpi;
   const d = new Date(`${m[1]}T${m[2]}`); // interprétation locale
   return Number.isNaN(d.getTime()) ? glpi : d.toISOString();
 }
 
+/**
+ * Collecteur d'événements GLPI par POLLING.
+ *
+ * Interroge les tickets modifiés depuis le curseur (avec fenêtre de chevauchement),
+ * puis produit des événements normalisés et lisibles par un LLM :
+ *   - `ticket.modified`  : titre, statut, priorité, type, catégorie (libellés inclus)
+ *   - `followup.added`   : nouveaux suivis (texte nettoyé, visibilité)
+ *   - `solution.added`   : nouvelles solutions (texte nettoyé, statut d'approbation)
+ */
 export class GlpiEventCollector {
   private timer: NodeJS.Timeout | null = null;
 
@@ -48,7 +41,6 @@ export class GlpiEventCollector {
 
   start(intervalSec: number): void {
     if (this.timer) return;
-    // première passe immédiate
     void this.tick().catch((e) => this.options.onError?.(e));
     this.timer = setInterval(() => {
       void this.tick().catch((e) => this.options.onError?.(e));
@@ -61,18 +53,17 @@ export class GlpiEventCollector {
     this.timer = null;
   }
 
-  /** Une passe de collecte. `now` injectable pour les tests. */
-  async tick(now: Date = new Date()): Promise<StoredEventLike[]> {
-    const baseCursor = this.store.getCursor(); // dernier « vu » réel
+  /** Une passe de collecte. `now` est injectable pour les tests déterministes. */
+  async tick(now: Date = new Date()): Promise<StoredEvent[]> {
+    const baseCursor = this.store.getCursor();
     const lookbackIso = new Date(now.getTime() - this.options.lookbackSec * 1000).toISOString();
     const cursor = baseCursor && baseCursor < lookbackIso ? baseCursor : lookbackIso;
 
-    // Tickets modifiés depuis (curseur - lookback).
-    // enrich:false — la collecte ne se sert que des identifiants bruts ; résoudre
-    // les libellés de 200 lignes à chaque passe multiplierait les appels GLPI.
+    // `enrich: false` évite N appels NameResolver par passe ; les enums (statut, priorité, type)
+    // et libellés déjà retournés par GLPI (catégorie, entité) sont tout de même normalisés !
     const tickets = await this.service.searchTickets({
       dateSince: cursor,
-      limit: 200,
+      limit: this.options.pollLimit ?? 200,
       enrich: false,
     });
 
@@ -80,46 +71,46 @@ export class GlpiEventCollector {
     const isNew = (iso: string) => iso.length > 0 && iso > baseCursor;
 
     for (const t of tickets) {
-      const id = Number(t["id"] ?? t["2"]);
-      if (!Number.isFinite(id)) continue;
+      if (!Number.isInteger(t.id) || t.id <= 0) continue;
 
-      const occurred = glpiDateToIso(String(t["date_mod"] ?? t["19"] ?? ""));
+      const occurred = glpiDateToIso(t.updated_at);
       if (occurred) {
         events.push({
           type: "ticket.modified",
-          ticket_id: id,
+          ticket_id: t.id,
           itemtype: "Ticket",
-          items_id: id,
-          recordKey: `ticket:${id}:mod`,
+          items_id: t.id,
+          recordKey: `ticket:${t.id}:mod`,
           occurred_at: occurred,
           payload: {
-            status: t["status"] ?? t["12"],
-            priority: t["priority"] ?? t["3"],
-            type: t["type"] ?? t["14"],
-            name: t["name"] ?? t["1"],
-            category: t["itilcategories_id"] ?? t["31"],
+            title: t.title,
+            status: t.status,
+            priority: t.priority,
+            type: t.type,
+            category: t.category,
+            entity: t.entity,
           },
         });
       }
 
-      // Suivis récents (date_mod du suivi > dernier vu).
+      // Suivis récents
       try {
-        const fups = await this.service.getFollowups(id, false);
+        const fups = await this.service.getFollowups(t.id, false);
         for (const f of fups) {
-          const fd = glpiDateToIso(String(f["date_mod"] ?? f["date"] ?? ""));
-          const fid = Number(f["id"]);
+          const fd = glpiDateToIso(f.updated_at ?? f.date);
           if (!isNew(fd)) continue;
           events.push({
             type: "followup.added",
-            ticket_id: id,
+            ticket_id: t.id,
             itemtype: "ITILFollowup",
-            items_id: Number.isFinite(fid) ? fid : id,
-            recordKey: `followup:${fid}`,
+            items_id: f.id > 0 ? f.id : t.id,
+            recordKey: `followup:${f.id}`,
             occurred_at: fd,
             payload: {
-              content: String(f["content"] ?? ""),
-              users_id: f["users_id"] ?? null,
-              is_private: Boolean(f["is_private"]),
+              content: f.content,
+              is_private: f.is_private,
+              visibility: f.visibility,
+              heading: f.heading,
             },
           });
         }
@@ -127,21 +118,23 @@ export class GlpiEventCollector {
         /* ignore les erreurs par sous-élément */
       }
 
-      // Solutions récentes.
+      // Solutions récentes
       try {
-        const sols = await this.service.getSolutions(id, false);
+        const sols = await this.service.getSolutions(t.id, false);
         for (const s of sols) {
-          const sd = glpiDateToIso(String(s["date_mod"] ?? s["date"] ?? ""));
-          const sid = Number(s["id"]);
+          const sd = glpiDateToIso(s.updated_at ?? s.date_creation);
           if (!isNew(sd)) continue;
           events.push({
             type: "solution.added",
-            ticket_id: id,
+            ticket_id: t.id,
             itemtype: "ITILSolution",
-            items_id: Number.isFinite(sid) ? sid : id,
-            recordKey: `solution:${sid}`,
+            items_id: s.id > 0 ? s.id : t.id,
+            recordKey: `solution:${s.id}`,
             occurred_at: sd,
-            payload: { content: String(s["content"] ?? "") },
+            payload: {
+              content: s.content,
+              approval_status: s.approval_status,
+            },
           });
         }
       } catch {
@@ -150,7 +143,6 @@ export class GlpiEventCollector {
     }
 
     const inserted = this.store.insertIfNew(events);
-    // On n'avance le curseur que sur des dates réelles (jamais dans le futur).
     let maxSeen = baseCursor;
     for (const ev of events) {
       if (ev.occurred_at > maxSeen) maxSeen = ev.occurred_at;
@@ -164,5 +156,3 @@ export class GlpiEventCollector {
     return inserted;
   }
 }
-
-type StoredEventLike = ReturnType<EventStore["insertIfNew"]>[number];

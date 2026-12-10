@@ -37,7 +37,9 @@ export class EventStore {
   private db: DatabaseSync;
 
   constructor(dbPath: string) {
-    mkdirSync(dirname(dbPath), { recursive: true });
+    if (dbPath !== ":memory:" && !dbPath.startsWith("file::memory:")) {
+      mkdirSync(dirname(dbPath), { recursive: true });
+    }
     this.db = new DatabaseSync(dbPath);
     this.db.exec("PRAGMA journal_mode = WAL;");
     this.db.exec(`

@@ -109,7 +109,7 @@ function parseSseData(body) {
     });
     assert.equal(toolsRes.status, 200);
     const toolsJson = parseSseData(await toolsRes.text());
-    assert.equal(toolsJson.result.tools.length, 26, "26 outils attendus");
+    assert.equal(toolsJson.result.tools.length, 31, "31 outils attendus");
 
     const sseCtrl = new AbortController();
     const sseTimer = setTimeout(() => sseCtrl.abort(), 500);
@@ -191,6 +191,7 @@ function parseSseData(body) {
       GLPI_VERSION: "10",
       GLPI_APP_TOKEN: "app-secret",
       GLPI_USER_TOKEN: "", // Volontairement vide : fourni par LibreChat UI !
+      GLPI_READONLY: "false",
       MCP_AUTH_TOKEN: "",  // LibreChat envoie le user_token GLPI en Bearer
       GLPI_EVENT_POLL_INTERVAL: "0",
       LOG_LEVEL: "error",
@@ -255,7 +256,7 @@ function parseSseData(body) {
       "glpi_add_followup_plan",
       { ticket_id: 1, content: "Suivi Alice" },
     );
-    assert.equal(planAlice.status, "pending_approval");
+    assert.equal(planAlice.status, "pending_confirmation");
 
     // 5) Bob utilise X-GLPI-User-Token (ou une autre session Bearer) -> session Bob & file d'approbation vide
     const bobInfo = await callTool(sessionId, { "X-GLPI-User-Token": "tok-bob" }, 5, "glpi_get_instance_info");
@@ -264,7 +265,7 @@ function parseSseData(body) {
     assert.equal(bobInfo.session.user_id, 20);
 
     const bobPending = await callTool(sessionId, { "X-GLPI-User-Token": "tok-bob" }, 6, "glpi_pending_actions");
-    assert.equal(bobPending.length, 0, "les actions en attente d'Alice ne doivent pas fuiter vers Bob");
+    assert.equal(bobPending.count, 0, "les actions en attente d'Alice ne doivent pas fuiter vers Bob");
 
     // 6) Mauvaise clé GLPI -> erreur 401 remontée dans session.error
     const badInfo = await callTool(sessionId, { Authorization: "Bearer tok-invalid" }, 7, "glpi_get_instance_info");
