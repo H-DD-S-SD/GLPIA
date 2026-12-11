@@ -1,6 +1,6 @@
 {
   "name": "glpia",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "GLPIA - Serveur MCP personnalisable pour GLPI (wrapper @pablo/glpi-api, lecture/écriture sécurisée, événements, sorties LLM lisibles)",
   "type": "module",
   "main": "dist/index.js",
@@ -19,7 +19,8 @@
     "smoke": "node test/smoke.mjs",
     "test:http": "node test/http.mjs",
     "test:integration": "node test/integration.mjs",
-    "prepack": "npm run build"
+    "prepack": "npm run build",
+    "bundle": "node scripts/build-bundle.mjs"
   },
   "engines": {
     "node": ">=22.5.0"
@@ -47,6 +48,11 @@
     "dist",
     "README.md",
     ".env.example",
-    "install.sh"
+    "install.sh",
+    "Dockerfile",
+    "compose.yaml",
+    ".dockerignore",
+    "vendor/.gitkeep",
+    "scripts/build-bundle.mjs"
   ]
 }

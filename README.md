@@ -6,6 +6,11 @@ L'accès HTTP et la couche métier GLPI sont découplés dans le paquet indépen
 - `pablo/glpi-api` : client REST, session, cache, élévation profil/entité, recherche dynamique, normalisation LLM, couverture complète tickets / KB / problèmes / changements / parc / référentiels.
 - `pablo/GLPIA` : serveur MCP (`httpStream`/SSE par défaut et `stdio`), isolation multi-utilisateur stricte par `user_token` (sessions, caches et files d'approbation isolés avec éviction LRU + TTL d'inactivité), durcissement lecture seule côté frontend, approbation en 2 temps et ressources MCP.
 
+Endpoints HTTP exposés :
+- Streamable HTTP : `http://<hôte>:8443/mcp`
+- SSE : `http://<hôte>:8443/sse`
+- Santé : `http://<hôte>:8443/health`
+
 ## Architecture multi-utilisateur (zéro `user_token` dans `.env`)
 
 **GLPIA ne stocke aucun `user_token` ni compte de service dans `.env`.**
@@ -52,7 +57,53 @@ mcpServers:
         title: "Clé API personnelle GLPI (lecture seule)"
 ```
 
-## Installation rapide (`install.sh`)
+## Déploiement
+
+### Option A — Archive autonome `.tar.gz` (serveurs **sans VPN homelab**, Docker ou Node.js)
+
+Les releases Forgejo publient une archive autonome **`glpia-v<version>-standalone.tar.gz`** (et son `.sha256`) qui **embarque `@pablo/glpi-api` et `@pablo/forgejo-updater` dans `./vendor/*.tgz`**, avec `Dockerfile`, `compose.yaml`, `install.sh`, `package.json` et `package-lock.json` prêts à l'emploi — **aucun accès à `forgejo.home.lab` ni au VPN homelab n'est nécessaire** sur le serveur cible.
+
+```bash
+tar -xzf glpia-v0.4.0-standalone.tar.gz
+cd glpia-0.4.0
+
+# Déploiement Docker Compose (recommandé, aucun Node.js local requis)
+./install.sh --docker
+# ou manuellement :
+cp .env.example .env   # renseigner GLPI_URL, GLPI_VERSION, GLPI_APP_TOKEN
+docker compose up -d --build
+
+# Ou en Node.js natif (Node.js >= 22.5.0)
+./install.sh
+npm run start:http
+```
+
+Pour générer cette archive manuellement depuis un clone homelab : `npm run bundle` (sortie dans `release/`).
+
+### Option B — Docker Compose depuis un clone Git (avec accès VPN homelab)
+
+```bash
+git clone https://forgejo.home.lab/pablo/GLPIA.git
+cd GLPIA
+./install.sh --docker
+```
+
+Build manuel avec la CA du Forgejo privé :
+
+```bash
+cp .env.example .env
+export FORGEJO_CA_CERT="$(cat /usr/local/share/ca-certificates/forgejo.crt)"
+docker compose up -d --build
+```
+
+Points importants Docker :
+- `compose.yaml` lie le port sur `127.0.0.1:${MCP_HTTP_PORT:-8443}` par défaut (`MCP_HTTP_BIND=127.0.0.1`). Pour exposer sur le LAN ou vers un autre conteneur (`host.docker.internal`), définir `MCP_HTTP_BIND=0.0.0.0` dans `.env` (ou `--bind 0.0.0.0`).
+- Les données SQLite sont persistées dans le volume Docker `glpia_data` (`/app/data`).
+- Le `HEALTHCHECK` intégré sonde `http://127.0.0.1:8443/health`.
+
+> **LibreChat en Docker / Protection SSRF :** utilisez `http://host.docker.internal:8443/mcp` si LibreChat tourne dans Docker, et autorisez la cible dans `librechat.yaml` (`mcpSettings.allowedAddresses: ["host.docker.internal:8443", "localhost:8443", "127.0.0.1:8443"]`).
+
+### Option C — Node.js natif (`install.sh`)
 
 Prérequis : **Node.js >= 22.5.0** (module natif `node:sqlite`).
 
@@ -62,7 +113,7 @@ cd GLPIA
 ./install.sh
 ```
 
-Mode non-interactif (CI / script / serveur) :
+Mode non-interactif (CI / script / serveur, compatible `--docker` ou natif) :
 
 ```bash
 ./install.sh --non-interactive \
@@ -72,8 +123,6 @@ Mode non-interactif (CI / script / serveur) :
   --transport httpStream --host 127.0.0.1 --port 8443 \
   --readonly true
 ```
-
-Le script vérifie Node >= 22.5, configure `.npmrc` et `NODE_EXTRA_CA_CERTS` (pour `@pablo/glpi-api`), installe les dépendances, compile TypeScript, génère `.env` (permissions `600`, sans `user_token`) et valide la configuration effective via `node dist/index.js --print-config`.
 
 ## Démarrage, mise à jour & options CLI
 
@@ -89,7 +138,10 @@ node dist/index.js --stdio
 # Afficher la configuration effective (sans aucun secret)
 node dist/index.js --print-config
 
-# Vérifier / appliquer une mise à jour depuis Forgejo Releases
+# Construire l'archive autonome .tar.gz (+ .sha256) embarquant @pablo/glpi-api
+npm run bundle
+
+# Vérifier / appliquer une mise à jour depuis Forgejo Releases (avec VPN homelab)
 node dist/index.js --update --check
 node dist/index.js --update
 
@@ -103,7 +155,7 @@ Voir [`.env.example`](.env.example) pour la liste complète des paramètres :
 - **Client GLPI** : `GLPI_URL`, `GLPI_VERSION`, `GLPI_API_PREFIX`, `GLPI_APP_TOKEN`, `GLPI_VERIFY_TLS`, `GLPI_TIMEOUT_MS`, `GLPI_AUTO_ELEVATE_PROFILE`, `GLPI_PROFILE_PREFERENCE`, `GLPI_ACTIVE_ENTITY_ID`, `GLPI_ACTIVE_ENTITY_RECURSIVE`, `GLPI_CACHE_TTL`, `GLPI_CACHE_MAX_ENTRIES`.
 - **Sorties LLM** : `GLPI_NAME_CACHE_TTL`, `GLPI_STRIP_HTML`, `GLPI_INCLUDE_RAW`, `GLPI_DEFAULT_LIMIT`, `GLPI_MAX_LIMIT`.
 - **Sécurité & écritures** : `GLPI_READONLY` (`true` par défaut), `GLPI_HIDE_WRITE_TOOLS_IN_READONLY`, `GLPI_PENDING_TTL`, `GLPI_DEFAULT_FOLLOWUP_PRIVATE`.
-- **Serveur MCP** : `MCP_SERVER_NAME`, `MCP_INSTRUCTIONS`, `MCP_TRANSPORT` (`httpStream` par défaut), `MCP_HTTP_HOST` (`127.0.0.1` par défaut), `MCP_HTTP_PORT`, `MCP_HTTP_ENDPOINT`, `MCP_HTTP_STATELESS`, `MCP_AUTH_TOKEN`, `MCP_MAX_SCOPES` (`200`), `MCP_SCOPE_IDLE_TTL` (`1800`s), `MCP_ENABLED_TOOL_GROUPS`, `MCP_DISABLED_TOOLS`, `MCP_EXPOSE_RESOURCES`.
+- **Serveur MCP** : `MCP_SERVER_NAME`, `MCP_INSTRUCTIONS`, `MCP_TRANSPORT` (`httpStream` par défaut), `MCP_HTTP_HOST` (`127.0.0.1` par défaut), `MCP_HTTP_BIND` (`127.0.0.1` pour Docker Compose), `MCP_HTTP_PORT`, `MCP_HTTP_ENDPOINT`, `MCP_HTTP_STATELESS`, `MCP_AUTH_TOKEN`, `MCP_MAX_SCOPES` (`200`), `MCP_SCOPE_IDLE_TTL` (`1800`s), `MCP_ENABLED_TOOL_GROUPS`, `MCP_DISABLED_TOOLS`, `MCP_EXPOSE_RESOURCES`.
 - **Événements & logs** : `GLPI_DATA_DIR`, `GLPI_EVENT_POLL_INTERVAL` (`0`), `GLPI_EVENT_LOOKBACK`, `GLPI_EVENT_POLL_LIMIT`, `GLPI_EVENT_PRUNE_DAYS`, `LOG_LEVEL`.
 
 ## Outils MCP exposés (56 outils — 100 % de `@pablo/glpi-api`)
