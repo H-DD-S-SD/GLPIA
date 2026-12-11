@@ -23,7 +23,7 @@ import {
   type McpAuthSession,
 } from "./mcp/scopes.js";
 
-export const GLPIA_VERSION = "0.4.0" as const;
+export const GLPIA_VERSION = "0.4.1" as const;
 export const VERSION = GLPIA_VERSION;
 
 export {

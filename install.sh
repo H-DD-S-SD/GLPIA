@@ -211,6 +211,64 @@ install_and_build() {
   ok "Build terminé (dist/index.js)"
 }
 
+read_secret() {
+  local prompt="$1"
+  local ans=""
+  local ch=""
+  printf '%s' "$prompt" >&2
+
+  if [[ ! -t 0 ]]; then
+    IFS= read -r ans || true
+    ans="${ans%$'\r'}"
+    printf '%s' "$ans"
+    return
+  fi
+
+  while IFS= read -r -s -n1 ch; do
+    # Entrée (\n => chaîne vide avec read -n1, ou \r) ou Ctrl-D
+    if [[ -z "$ch" || "$ch" == $'\r' || "$ch" == $'\n' || "$ch" == $'\x04' ]]; then
+      break
+    fi
+    # Backspace (DEL 0x7f ou BS 0x08)
+    if [[ "$ch" == $'\x7f' || "$ch" == $'\x08' ]]; then
+      if (( ${#ans} > 0 )); then
+        ans="${ans%?}"
+        printf '\b \b' >&2
+      fi
+      continue
+    fi
+    # Ctrl-U : effacer toute la saisie
+    if [[ "$ch" == $'\x15' ]]; then
+      while (( ${#ans} > 0 )); do
+        ans="${ans%?}"
+        printf '\b \b' >&2
+      done
+      continue
+    fi
+    # Séquences d'échappement ANSI (flèches clavier, bracketed paste \e[200~ / \e[201~)
+    if [[ "$ch" == $'\x1b' ]]; then
+      local seq="" ord=0
+      if IFS= read -r -s -n1 -t 0.05 seq; then
+        if [[ "$seq" == "[" || "$seq" == "O" ]]; then
+          while IFS= read -r -s -n1 -t 0.05 seq; do
+            LC_ALL=C printf -v ord '%d' "'$seq" 2>/dev/null || ord=0
+            (( ord >= 64 && ord <= 126 )) && break
+          done
+        fi
+      fi
+      continue
+    fi
+    # Ignorer tout autre caractère de contrôle
+    if [[ "$ch" == [[:cntrl:]] ]]; then
+      continue
+    fi
+    ans+="$ch"
+    printf '*' >&2
+  done
+  printf '\n' >&2
+  printf '%s' "$ans"
+}
+
 prompt_val() {
   local label="$1"
   local def="$2"
@@ -218,13 +276,18 @@ prompt_val() {
   local ans=""
   if [[ "$secret" == "true" ]]; then
     if [[ -n "$def" ]]; then
-      read -r -s -p "$label [déjà défini, Entrée pour conserver] : " ans
+      ans="$(read_secret "$label [déjà défini, Entrée pour conserver] : ")"
     else
-      read -r -s -p "$label : " ans
+      ans="$(read_secret "$label : ")"
     fi
-    echo
   else
-    read -r -p "$label [$def] : " ans
+    printf '%s [%s] : ' "$label" "$def" >&2
+    if [[ -t 0 ]]; then
+      read -e -r ans || true
+    else
+      IFS= read -r ans || true
+    fi
+    ans="${ans%$'\r'}"
   fi
   printf '%s' "${ans:-$def}"
 }
