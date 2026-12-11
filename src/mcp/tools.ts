@@ -19,6 +19,7 @@ import {
   type ToolGroup,
 } from "../config.js";
 import type { EventStore } from "../events/store.js";
+import { diagnoseAppToken } from "./errors.js";
 import type { ApprovalStore } from "./approval.js";
 import {
   describeAssignment,
@@ -65,6 +66,10 @@ function jsonText(data: unknown): string {
 }
 
 function formatError(err: unknown): string {
+  const appToken = diagnoseAppToken(err);
+  if (appToken) {
+    return jsonText(appToken);
+  }
   if (err instanceof GlpiError) {
     return jsonText({
       error: err.code,
