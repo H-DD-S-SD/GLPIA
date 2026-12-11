@@ -23,7 +23,7 @@ import {
   type McpAuthSession,
 } from "./mcp/scopes.js";
 
-export const GLPIA_VERSION = "0.4.1" as const;
+export const GLPIA_VERSION = "0.4.2" as const;
 export const VERSION = GLPIA_VERSION;
 
 export {
@@ -137,6 +137,12 @@ export interface GlpiaRuntime {
 /** Instancie un serveur MCP GLPIA complet et personnalisable (usage CLI ou programmatique). */
 export function createGlpiaServer(cfg: ResolvedConfig): GlpiaRuntime {
   const log = makeLogger(cfg.logLevel);
+  if (cfg.glpi.appToken.length === 0) {
+    log(
+      "warn",
+      "GLPI_APP_TOKEN est vide : tout appel aux données GLPI échouera (GLPI répond « le paramètre app_token est manquant »). Renseignez GLPI_APP_TOKEN dans le .env, puis Docker : docker compose up -d --force-recreate (un simple restart ne recharge pas env_file) ; Node natif : redémarrer le service.",
+    );
+  }
   const defaultClient = new GlpiClient(toGlpiClientConfig(cfg));
   const defaultService = new GlpiService(defaultClient, toGlpiServiceOptions(cfg));
   const defaultApproval = new ApprovalStore(cfg.writes.pendingTtlSec);
@@ -199,6 +205,7 @@ export function createGlpiaServer(cfg: ResolvedConfig): GlpiaRuntime {
         stateless: cfg.mcp.httpStateless,
         readOnly: cfg.writes.readOnly,
         tools: registeredTools.length,
+        hasAppToken: cfg.glpi.appToken.length > 0,
         auth: cfg.mcp.authToken ? "mcp-token+user-header" : "per-user-header",
       });
     } else {

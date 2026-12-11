@@ -64,8 +64,8 @@ mcpServers:
 Les releases Forgejo publient une archive autonome **`glpia-v<version>-standalone.tar.gz`** (et son `.sha256`) qui **embarque `@pablo/glpi-api` et `@pablo/forgejo-updater` dans `./vendor/*.tgz`**, avec `Dockerfile`, `compose.yaml`, `install.sh`, `package.json` et `package-lock.json` prêts à l'emploi — **aucun accès à `forgejo.home.lab` ni au VPN homelab n'est nécessaire** sur le serveur cible.
 
 ```bash
-tar -xzf glpia-v0.4.1-standalone.tar.gz
-cd glpia-0.4.1
+tar -xzf glpia-v0.4.2-standalone.tar.gz
+cd glpia-0.4.2
 
 # Déploiement Docker Compose (recommandé, aucun Node.js local requis)
 ./install.sh --docker
@@ -148,6 +148,26 @@ node dist/index.js --update
 # Surcharger des paramètres au lancement
 node dist/index.js --http --host 127.0.0.1 --port 8443 --readwrite --tool-groups read,write,approval
 ```
+
+## Dépannage — « le paramètre app_token est manquant »
+
+GLPI renvoie `ERROR_APP_TOKEN_PARAMETERS_MISSING` quand la requête ne porte aucun en-tête `App-Token` : c'est **toujours** que `GLPI_APP_TOKEN` est vide au démarrage du processus GLPIA (pas un problème de clé utilisateur).
+
+1. Contrôler la valeur chargée, jamais le `.env` sur disque :
+   ```bash
+   # Docker
+   docker compose exec glpia node dist/index.js --print-config   # "has_app_token": true attendu
+   # Node natif
+   node dist/index.js --print-config
+   ```
+2. **Docker** : après édition du `.env`, recréer le conteneur — `docker compose restart` ne recharge pas `env_file` :
+   ```bash
+   docker compose up -d --force-recreate
+   ```
+3. **Node natif** : redémarrer le service (`systemctl --user restart glpia.service`).
+4. `--app-token` passé à `install.sh` alors qu'un `.env` existait : le flag est ignoré (`.env` conservé) — utiliser `--force-env` ou éditer `.env`.
+
+Depuis GLPIA 0.4.2, l'outil en échec renvoie un diagnostic `GLPI_APP_TOKEN_MISSING` / `GLPI_APP_TOKEN_INVALID` avec ces étapes, et le serveur journalise un avertissement au démarrage si le jeton est absent.
 
 ## Personnalisation (`.env`)
 

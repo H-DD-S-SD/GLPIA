@@ -295,6 +295,9 @@ prompt_val() {
 # 5. Assistant de configuration .env (zéro user_token côté serveur)
 configure_env() {
   if [[ -f ".env" && "$FORCE_ENV" != "true" ]]; then
+    if [[ -n "$CFG_APP_TOKEN" || -n "${GLPI_APP_TOKEN:-}" ]]; then
+      warn "--app-token/GLPI_APP_TOKEN ignoré : un .env existe déjà et est conservé (utilisez --force-env pour le régénérer)."
+    fi
     if [[ "$NON_INTERACTIVE" == "true" ]]; then
       info "Fichier .env existant conservé (utilisez --force-env pour le régénérer)."
       return
@@ -396,18 +399,35 @@ EOF
 }
 
 # 6. Vérification post-installation
+assert_app_token_configured() {
+  local cfg_out="$1"
+  local scope="$2"
+  if ! printf '%s' "$cfg_out" | grep -q '"has_app_token": true'; then
+    fail "GLPI_APP_TOKEN est vide ${scope} : tout appel GLPI échouera (« le paramètre app_token est manquant »).
+  → Renseigner GLPI_APP_TOKEN dans $(pwd)/.env (Client API GLPI : Configuration > Générale > API),
+  → Docker : docker compose up -d --force-recreate (un simple restart ne recharge pas env_file),
+  → Contrôle : docker compose exec glpia node dist/index.js --print-config → \"has_app_token\": true,
+  → Node natif : systemctl --user restart glpia.service (ou relancer le processus)."
+  fi
+}
+
 verify_install() {
   if [[ "$SKIP_CHECK" == "true" ]]; then
     return
   fi
+  local cfg_out=""
   if [[ "$USE_DOCKER" == "true" ]]; then
     info "Vérification de la configuration effective dans le conteneur..."
-    docker compose exec -T glpia node dist/index.js --print-config
-    ok "GLPIA est démarré dans Docker (port ${CFG_HTTP_PORT})."
+    cfg_out="$(docker compose exec -T glpia node dist/index.js --print-config 2>&1)" || true
+    printf '%s\n' "$cfg_out"
+    assert_app_token_configured "$cfg_out" "dans le conteneur Docker"
+    ok "GLPIA est démarré dans Docker (port ${CFG_HTTP_PORT}, App-Token chargé)."
     return
   fi
   info "Vérification de la configuration effective (--print-config)..."
-  node "$SCRIPT_DIR/dist/index.js" --print-config
+  cfg_out="$(node "$SCRIPT_DIR/dist/index.js" --print-config 2>&1)" || true
+  printf '%s\n' "$cfg_out"
+  assert_app_token_configured "$cfg_out" "dans l'environnement du processus"
   ok "GLPIA est installé et prêt."
 }
 
