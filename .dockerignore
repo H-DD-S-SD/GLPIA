@@ -1,9 +1,14 @@
 node_modules
 dist
 data
+release
 test
+scripts
 .git
+.forgejo
 .env
 .env.*
 !.env.example
 *.log
+*.tar.gz
+*.tar.gz.sha256

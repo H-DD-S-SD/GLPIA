@@ -2,16 +2,20 @@
 FROM node:22-alpine AS builder
 WORKDIR /app
 
-# Support optionnel d'une CA interne (ex. Forgejo privé hébergeant @pablo/glpi-api)
+# Support optionnel d'une CA interne (build depuis un clone git avec Forgejo privé)
 ARG FORGEJO_CA_CERT=""
 RUN if [ -n "$FORGEJO_CA_CERT" ]; then \
+      apk add --no-cache ca-certificates && \
       printf "%s\n" "$FORGEJO_CA_CERT" > /usr/local/share/ca-certificates/forgejo.crt && \
       update-ca-certificates; \
     fi
 ENV NODE_EXTRA_CA_CERTS=/etc/ssl/certs/ca-certificates.crt
 
 COPY package.json package-lock.json .npmrc ./
-RUN npm ci --no-audit --no-fund
+COPY vendor ./vendor
+# Installer git uniquement si package.json contient des dépendances git+ (clone git hors bundle autonome)
+RUN if grep -q '"git+' package.json; then apk add --no-cache git; fi && \
+    npm ci --no-audit --no-fund
 COPY tsconfig.json ./
 COPY src ./src
 RUN npm run build && npm prune --omit=dev
@@ -25,10 +29,10 @@ ENV NODE_ENV=production \
     MCP_HTTP_ENDPOINT=/mcp \
     GLPI_DATA_DIR=/app/data
 
-COPY --from=builder /app/package.json ./
-COPY --from=builder /app/node_modules ./node_modules
-COPY --from=builder /app/dist ./dist
-RUN mkdir -p /app/data && chown -R node:node /app
+COPY --from=builder --chown=node:node /app/package.json ./
+COPY --from=builder --chown=node:node /app/node_modules ./node_modules
+COPY --from=builder --chown=node:node /app/dist ./dist
+RUN mkdir -p /app/data && chown node:node /app /app/data
 
 USER node
 EXPOSE 8443

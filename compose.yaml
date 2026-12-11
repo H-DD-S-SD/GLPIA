@@ -1,6 +1,9 @@
 services:
   glpia:
-    build: .
+    build:
+      context: .
+      args:
+        FORGEJO_CA_CERT: ${FORGEJO_CA_CERT:-}
     container_name: glpia-mcp
     restart: unless-stopped
     env_file:
@@ -11,7 +14,7 @@ services:
       MCP_HTTP_PORT: "8443"
       GLPI_DATA_DIR: /app/data
     ports:
-      - "${MCP_HTTP_PORT:-8443}:8443"
+      - "${MCP_HTTP_BIND:-127.0.0.1}:${MCP_HTTP_PORT:-8443}:8443"
     volumes:
       - glpia_data:/app/data
 

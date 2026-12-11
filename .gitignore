@@ -10,3 +10,6 @@ data/
 .env.test
 .env.local
 .env.*.local
+release/
+*.tar.gz
+*.tar.gz.sha256

@@ -22,6 +22,7 @@ SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 cd "$SCRIPT_DIR"
 
 NON_INTERACTIVE=false
+USE_DOCKER=false
 SKIP_INSTALL=false
 SKIP_CHECK=false
 FORCE_ENV=false
@@ -37,6 +38,7 @@ CFG_HIDE_WRITE="${GLPI_HIDE_WRITE_TOOLS_IN_READONLY:-false}"
 CFG_STRIP_HTML="${GLPI_STRIP_HTML:-true}"
 CFG_TRANSPORT="${MCP_TRANSPORT:-httpStream}"
 CFG_HTTP_HOST="${MCP_HTTP_HOST:-127.0.0.1}"
+CFG_HTTP_BIND="${MCP_HTTP_BIND:-}"
 CFG_HTTP_PORT="${MCP_HTTP_PORT:-8443}"
 CFG_HTTP_ENDPOINT="${MCP_HTTP_ENDPOINT:-/mcp}"
 CFG_AUTH_TOKEN="${MCP_AUTH_TOKEN:-}"
@@ -51,6 +53,7 @@ Aucun user_token ni compte de service n'est stocké dans .env : chaque utilisate
 fournit sa clé API GLPI personnelle dans les en-têtes du frontend MCP.
 
 Options :
+  --docker                   Déploie via Docker Compose (aucun Node.js local requis)
   --non-interactive          Ne pose aucune question (utilise les flags / variables d'env)
   --force-env                Écrase un fichier .env existant (sauvegarde .env.bak)
   --skip-install             Ne relance pas npm install / npm run build
@@ -67,7 +70,8 @@ Paramètres de configuration (.env) :
   --hide-write <true|false>  Masquer les outils d'écriture en mode lecture seule
   --strip-html <true|false>  Convertir le HTML GLPI en texte clair (défaut: true)
   --transport <httpStream|stdio>  Transport MCP (défaut: httpStream)
-  --host <ip>                Hôte HTTP (défaut: 127.0.0.1)
+  --host <ip>                Hôte HTTP natif (défaut: 127.0.0.1)
+  --bind <ip>                Adresse de bind hôte Docker Compose (défaut: 127.0.0.1)
   --port <port>              Port HTTP (défaut: 8443)
   --endpoint <path>          Endpoint HTTP (défaut: /mcp)
   --auth-token <token>       Jeton MCP_AUTH_TOKEN optionnel (vide si Bearer=user_token)
@@ -80,6 +84,7 @@ EOF
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    --docker) USE_DOCKER=true; shift ;;
     --non-interactive) NON_INTERACTIVE=true; shift ;;
     --force-env) FORCE_ENV=true; shift ;;
     --skip-install) SKIP_INSTALL=true; shift ;;
@@ -95,6 +100,7 @@ while [[ $# -gt 0 ]]; do
     --strip-html) CFG_STRIP_HTML="$2"; shift 2 ;;
     --transport) CFG_TRANSPORT="$2"; shift 2 ;;
     --host) CFG_HTTP_HOST="$2"; shift 2 ;;
+    --bind) CFG_HTTP_BIND="$2"; shift 2 ;;
     --port) CFG_HTTP_PORT="$2"; shift 2 ;;
     --endpoint) CFG_HTTP_ENDPOINT="$2"; shift 2 ;;
     --auth-token) CFG_AUTH_TOKEN="$2"; shift 2 ;;
@@ -110,6 +116,40 @@ info() { printf '\033[1;34m[glpia]\033[0m %s\n' "$*"; }
 ok()   { printf '\033[1;32m[ok]\033[0m %s\n' "$*"; }
 warn() { printf '\033[1;33m[warn]\033[0m %s\n' "$*"; }
 fail() { printf '\033[1;31m[err]\033[0m %s\n' "$*" >&2; exit 1; }
+
+# Détecte une archive autonome (vendor/*.tgz) sans besoin de VPN homelab
+is_standalone_bundle() {
+  compgen -G "vendor/pablo-glpi-api-*.tgz" >/dev/null 2>&1 || grep -q '"file:./vendor/' package.json 2>/dev/null
+}
+
+check_docker() {
+  command -v docker >/dev/null 2>&1 || fail "Docker est requis pour --docker mais introuvable dans le PATH."
+  docker compose version >/dev/null 2>&1 || fail "Le plugin 'docker compose' est requis mais introuvable."
+  ok "Docker $(docker --version | awk '{print $3}' | tr -d ',') / $(docker compose version --short)"
+}
+
+deploy_docker() {
+  if [[ "$SKIP_INSTALL" == "true" ]]; then
+    info "Déploiement Docker ignoré (--skip-install)."
+    return
+  fi
+  if ! is_standalone_bundle && [[ -z "${FORGEJO_CA_CERT:-}" ]]; then
+    local ca_file=""
+    if [[ -n "$CA_CERT" && -f "$CA_CERT" ]]; then
+      ca_file="$CA_CERT"
+    elif [[ -f "/usr/local/share/ca-certificates/forgejo.crt" ]]; then
+      ca_file="/usr/local/share/ca-certificates/forgejo.crt"
+    fi
+    if [[ -n "$ca_file" ]]; then
+      info "Passage du certificat Forgejo ($ca_file) au build Docker (FORGEJO_CA_CERT)."
+      export FORGEJO_CA_CERT
+      FORGEJO_CA_CERT="$(cat "$ca_file")"
+    fi
+  fi
+  info "Construction et démarrage de la stack Docker Compose..."
+  docker compose up -d --build
+  ok "Conteneur glpia-mcp démarré."
+}
 
 # 1. Vérifier Node.js >= 22.5.0 et npm
 check_node() {
@@ -128,6 +168,10 @@ check_node() {
 
 # 2. Configurer le CA système si présent (utile pour le registre Forgejo privé)
 setup_ca() {
+  if is_standalone_bundle; then
+    ok "Archive autonome détectée (./vendor/*.tgz) : aucun accès à forgejo.home.lab requis."
+    return
+  fi
   if [[ -n "$CA_CERT" ]]; then
     [[ -f "$CA_CERT" ]] || fail "Certificat CA introuvable : $CA_CERT"
     export NODE_EXTRA_CA_CERTS="$CA_CERT"
@@ -141,6 +185,9 @@ setup_ca() {
 
 # 3. Garantir .npmrc pour le scope @pablo (@pablo/glpi-api)
 setup_npmrc() {
+  if is_standalone_bundle; then
+    return
+  fi
   if [[ ! -f ".npmrc" ]] || ! grep -q '^@pablo:registry=' .npmrc; then
     info "Configuration du registre @pablo dans .npmrc ($NPM_REGISTRY)"
     printf '@pablo:registry=%s\n' "$NPM_REGISTRY" >> .npmrc
@@ -215,7 +262,13 @@ configure_env() {
       CFG_HIDE_WRITE="$(prompt_val "Masquer les outils d'écriture en mode lecture seule ? (true/false)" "$CFG_HIDE_WRITE")"
     fi
     CFG_TRANSPORT="$(prompt_val "Transport MCP (httpStream ou stdio)" "$CFG_TRANSPORT")"
-    if [[ "$CFG_TRANSPORT" == "httpStream" ]]; then
+    if [[ "$USE_DOCKER" == "true" ]]; then
+    echo "  Logs Docker              :  docker compose logs -f glpia"
+    echo "  Endpoint MCP             :  http://${CFG_HTTP_BIND}:${CFG_HTTP_PORT}${CFG_HTTP_ENDPOINT}"
+    echo "  Endpoint lecture seule   :  http://${CFG_HTTP_BIND}:${CFG_HTTP_PORT}${CFG_HTTP_ENDPOINT}?readonly=true"
+    echo "  Santé                    :  http://${CFG_HTTP_BIND}:${CFG_HTTP_PORT}/health"
+    echo "  Authentification         :  chaque utilisateur saisit sa clé API GLPI dans le frontend (Authorization: Bearer <cle> ou X-GLPI-User-Token)."
+  elif [[ "$CFG_TRANSPORT" == "httpStream" ]]; then
       CFG_HTTP_HOST="$(prompt_val "Adresse d'écoute HTTP (127.0.0.1 ou 0.0.0.0)" "$CFG_HTTP_HOST")"
       CFG_HTTP_PORT="$(prompt_val "Port HTTP" "$CFG_HTTP_PORT")"
       CFG_HTTP_ENDPOINT="$(prompt_val "Chemin endpoint HTTP" "$CFG_HTTP_ENDPOINT")"
@@ -225,6 +278,7 @@ configure_env() {
   fi
 
   [[ -n "$CFG_GLPI_URL" ]] || CFG_GLPI_URL="https://glpi.exemple.fr"
+  [[ -n "$CFG_HTTP_BIND" ]] || CFG_HTTP_BIND="$CFG_HTTP_HOST"
 
   umask 077
   cat > .env <<EOF
@@ -256,6 +310,7 @@ GLPI_DEFAULT_FOLLOWUP_PRIVATE=false
 MCP_SERVER_NAME=glpia
 MCP_TRANSPORT=${CFG_TRANSPORT}
 MCP_HTTP_HOST=${CFG_HTTP_HOST}
+MCP_HTTP_BIND=${CFG_HTTP_BIND}
 MCP_HTTP_PORT=${CFG_HTTP_PORT}
 MCP_HTTP_ENDPOINT=${CFG_HTTP_ENDPOINT}
 MCP_HTTP_STATELESS=false
@@ -282,6 +337,12 @@ verify_install() {
   if [[ "$SKIP_CHECK" == "true" ]]; then
     return
   fi
+  if [[ "$USE_DOCKER" == "true" ]]; then
+    info "Vérification de la configuration effective dans le conteneur..."
+    docker compose exec -T glpia node dist/index.js --print-config
+    ok "GLPIA est démarré dans Docker (port ${CFG_HTTP_PORT})."
+    return
+  fi
   info "Vérification de la configuration effective (--print-config)..."
   node "$SCRIPT_DIR/dist/index.js" --print-config
   ok "GLPIA est installé et prêt."
@@ -301,10 +362,19 @@ print_usage_snippets() {
   fi
 }
 
-check_node
-setup_ca
-setup_npmrc
-install_and_build
-configure_env
-verify_install
-print_usage_snippets
+if [[ "$USE_DOCKER" == "true" ]]; then
+  check_docker
+  setup_ca
+  configure_env
+  deploy_docker
+  verify_install
+  print_usage_snippets
+else
+  check_node
+  setup_ca
+  setup_npmrc
+  install_and_build
+  configure_env
+  verify_install
+  print_usage_snippets
+fi

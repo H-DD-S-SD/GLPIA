@@ -33,3 +33,15 @@ jobs:
           npm run smoke
           npm run test:integration
           npm run test:http
+      - name: Vérification bundle autonome (hors VPN / sans CA Forgejo)
+        run: |
+          export PATH="/opt/node22/bin:$PATH"
+          TMPDIR_B="$(mktemp -d)"
+          trap 'rm -rf "$TMPDIR_B"' EXIT
+          node scripts/build-bundle.mjs --out "$TMPDIR_B/out"
+          tar -xzf "$TMPDIR_B/out/"glpia-*-standalone.tar.gz -C "$TMPDIR_B"
+          BUNDLE_DIR="$(find "$TMPDIR_B" -mindepth 1 -maxdepth 1 -type d -name 'glpia-*' | head -n 1)"
+          cd "$BUNDLE_DIR"
+          env -u NODE_EXTRA_CA_CERTS npm ci --no-audit --no-fund
+          npm run build
+          GLPI_URL=https://glpi.exemple.fr GLPI_APP_TOKEN=dummy node dist/index.js --print-config >/dev/null
