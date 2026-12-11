@@ -64,8 +64,8 @@ mcpServers:
 Les releases Forgejo publient une archive autonome **`glpia-v<version>-standalone.tar.gz`** (et son `.sha256`) qui **embarque `@pablo/glpi-api` et `@pablo/forgejo-updater` dans `./vendor/*.tgz`**, avec `Dockerfile`, `compose.yaml`, `install.sh`, `package.json` et `package-lock.json` prêts à l'emploi — **aucun accès à `forgejo.home.lab` ni au VPN homelab n'est nécessaire** sur le serveur cible.
 
 ```bash
-tar -xzf glpia-v0.4.0-standalone.tar.gz
-cd glpia-0.4.0
+tar -xzf glpia-v0.4.1-standalone.tar.gz
+cd glpia-0.4.1
 
 # Déploiement Docker Compose (recommandé, aucun Node.js local requis)
 ./install.sh --docker
