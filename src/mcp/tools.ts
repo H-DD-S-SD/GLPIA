@@ -1089,6 +1089,12 @@ export function registerTools(server: FastMCP<McpAuthSession>, deps: ToolDeps): 
       if (a.preset && a.type === undefined) applied.push(`type=${service.typeLabel(typeCode)}`);
       if (a.preset && a.priority === undefined) applied.push(`priorité=${service.priorityLabel(priority)}`);
       if (a.preset && a.entities_id === undefined && entitiesId !== undefined) applied.push(`entité=#${entitiesId}`);
+      if (a.preset === "app" && a.itilcategories_id === undefined && config.service.defaultCategoryId === null) {
+        throw new GlpiError(
+          "INVALID_INPUT",
+          "Périmètre app non configuré : renseigner GLPI_DEFAULT_CATEGORY_ID (ID de la catégorie ITIL applicative) puis redémarrer, ou passer itilcategories_id explicitement.",
+        );
+      }
       const presetCategoryId =
         a.preset === "app" ? config.service.defaultCategoryId ?? undefined : undefined;
       const categoryId = a.itilcategories_id ?? presetCategoryId;
