@@ -1,6 +1,6 @@
 {
   "name": "glpia",
-  "version": "0.4.2",
+  "version": "0.4.3",
   "description": "GLPIA - Serveur MCP personnalisable pour GLPI (wrapper @pablo/glpi-api, lecture/écriture sécurisée, événements, sorties LLM lisibles)",
   "type": "module",
   "main": "dist/index.js",
@@ -33,8 +33,8 @@
   ],
   "license": "MIT",
   "dependencies": {
-    "@pablo/forgejo-updater": "git+https://forgejo.home.lab/pablo/forgejo-updater.git",
-    "@pablo/glpi-api": "^0.2.0",
+    "@pablo/forgejo-updater": "github:H-DD-S-SD/forgejo-updater#v0.1.0",
+    "@pablo/glpi-api": "github:H-DD-S-SD/glpi-api#v0.2.1",
     "dotenv": "^16.4.5",
     "fastmcp": "^4.22.0",
     "zod": "^3.24.0"

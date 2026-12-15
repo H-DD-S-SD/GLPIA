@@ -1,8 +1,10 @@
 # GLPIA — Serveur MCP multi-utilisateur pour GLPI (10 & 11)
 
+Dépôt public : <https://github.com/H-DD-S-SD/GLPIA> (miroir homelab : `forgejo.home.lab/pablo/GLPIA`).
+
 Serveur [Model Context Protocol (MCP)](https://modelcontextprotocol.io) dédié à l'ITSM **GLPI** (REST v10 `/apirest.php` et v11 `/api.php/v1`), conçu pour être directement consommable par un LLM (**sorties normalisées en champs nommés avec libellés humains + identifiants, sans clés numériques brutes ni HTML**) et sécurisé par défaut (**multi-utilisateur strict sans compte de service**, **lecture seule globale par défaut**, **option lecture seule côté frontend**, **écriture en 2 temps `plan → confirm`**).
 
-L'accès HTTP et la couche métier GLPI sont découplés dans le paquet indépendant **[`@pablo/glpi-api`](https://forgejo.home.lab/pablo/glpi-api)** (`v0.2.0`) :
+L'accès HTTP et la couche métier GLPI sont découplés dans le paquet indépendant **[`@pablo/glpi-api`](https://github.com/H-DD-S-SD/glpi-api)** (`v0.2.1`) :
 - `pablo/glpi-api` : client REST, session, cache, élévation profil/entité, recherche dynamique, normalisation LLM, couverture complète tickets / KB / problèmes / changements / parc / référentiels.
 - `pablo/GLPIA` : serveur MCP (`httpStream`/SSE par défaut et `stdio`), isolation multi-utilisateur stricte par `user_token` (sessions, caches et files d'approbation isolés avec éviction LRU + TTL d'inactivité), durcissement lecture seule côté frontend, approbation en 2 temps et ressources MCP.
 
@@ -61,7 +63,7 @@ mcpServers:
 
 ### Option A — Archive autonome `.tar.gz` (serveurs **sans VPN homelab**, Docker ou Node.js)
 
-Les releases Forgejo publient une archive autonome **`glpia-v<version>-standalone.tar.gz`** (et son `.sha256`) qui **embarque `@pablo/glpi-api` et `@pablo/forgejo-updater` dans `./vendor/*.tgz`**, avec `Dockerfile`, `compose.yaml`, `install.sh`, `package.json` et `package-lock.json` prêts à l'emploi — **aucun accès à `forgejo.home.lab` ni au VPN homelab n'est nécessaire** sur le serveur cible.
+Les releases (GitHub et Forgejo) publient une archive autonome **`glpia-v<version>-standalone.tar.gz`** (et son `.sha256`) qui **embarque `@pablo/glpi-api` et `@pablo/forgejo-updater` dans `./vendor/*.tgz`**, avec `Dockerfile`, `compose.yaml`, `install.sh`, `package.json` et `package-lock.json` prêts à l'emploi — **aucun accès à `forgejo.home.lab` ni au VPN homelab n'est nécessaire** sur le serveur cible.
 
 ```bash
 tar -xzf glpia-v0.4.2-standalone.tar.gz
@@ -80,19 +82,18 @@ npm run start:http
 
 Pour générer cette archive manuellement depuis un clone homelab : `npm run bundle` (sortie dans `release/`).
 
-### Option B — Docker Compose depuis un clone Git (avec accès VPN homelab)
+### Option B — Docker Compose depuis un clone Git
 
 ```bash
-git clone https://forgejo.home.lab/pablo/GLPIA.git
+git clone https://github.com/H-DD-S-SD/GLPIA.git
 cd GLPIA
 ./install.sh --docker
 ```
 
-Build manuel avec la CA du Forgejo privé :
+Build manuel :
 
 ```bash
 cp .env.example .env
-export FORGEJO_CA_CERT="$(cat /usr/local/share/ca-certificates/forgejo.crt)"
 docker compose up -d --build
 ```
 
@@ -108,7 +109,7 @@ Points importants Docker :
 Prérequis : **Node.js >= 22.5.0** (module natif `node:sqlite`).
 
 ```bash
-git clone https://forgejo.home.lab/pablo/GLPIA.git
+git clone https://github.com/H-DD-S-SD/GLPIA.git
 cd GLPIA
 ./install.sh
 ```
@@ -141,7 +142,7 @@ node dist/index.js --print-config
 # Construire l'archive autonome .tar.gz (+ .sha256) embarquant @pablo/glpi-api
 npm run bundle
 
-# Vérifier / appliquer une mise à jour depuis Forgejo Releases (avec VPN homelab)
+# Vérifier / appliquer une mise à jour depuis les releases Forgejo (--forgejo-url / FORGEJO_URL)
 node dist/index.js --update --check
 node dist/index.js --update
 

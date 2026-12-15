@@ -94,11 +94,24 @@ function main() {
         );
       }
       const before = new Set(readdirSync(vendorDir));
-      execFileSync(
-        "npm",
-        ["pack", "--ignore-scripts", "--pack-destination", vendorDir],
-        { cwd: modDir, stdio: ["ignore", "pipe", "inherit"] },
-      );
+      // npm pack exécute le script `prepare` de la dépendance installée (même avec
+      // --ignore-scripts), or sa devDependency `typescript` a disparu de node_modules :
+      // on packe une copie temporaire dont les scripts sont retirés.
+      const packSrc = mkdtempSync(join(tmpdir(), "glpia-pack-"));
+      try {
+        cpSync(modDir, packSrc, { recursive: true });
+        const packPkgPath = join(packSrc, "package.json");
+        const packPkg = JSON.parse(readFileSync(packPkgPath, "utf8"));
+        delete packPkg.scripts;
+        writeFileSync(packPkgPath, JSON.stringify(packPkg, null, 2));
+        execFileSync(
+          "npm",
+          ["pack", "--ignore-scripts", "--pack-destination", vendorDir],
+          { cwd: packSrc, stdio: ["ignore", "pipe", "inherit"] },
+        );
+      } finally {
+        rmSync(packSrc, { recursive: true, force: true });
+      }
       const after = readdirSync(vendorDir).filter((f) => !before.has(f) && f.endsWith(".tgz"));
       if (after.length !== 1) {
         throw new Error(`Impossible d'identifier le .tgz généré pour ${depName} (${after.join(", ")})`);
@@ -157,7 +170,7 @@ function main() {
     delete cleanEnv.npm_config_registry;
     execFileSync(
       "npm",
-      ["install", "--package-lock-only", "--no-audit", "--no-fund"],
+      ["install", "--package-lock-only", "--ignore-scripts", "--no-audit", "--no-fund"],
       { cwd: stageDir, env: cleanEnv, stdio: ["ignore", "pipe", "inherit"] },
     );
 

@@ -27,7 +27,7 @@ SKIP_INSTALL=false
 SKIP_CHECK=false
 FORCE_ENV=false
 CA_CERT="${NODE_EXTRA_CA_CERTS:-}"
-NPM_REGISTRY="https://forgejo.home.lab/api/packages/pablo/npm/"
+NPM_REGISTRY=""
 
 CFG_GLPI_URL="${GLPI_URL:-}"
 CFG_GLPI_VERSION="${GLPI_VERSION:-11}"
@@ -59,7 +59,7 @@ Options :
   --skip-install             Ne relance pas npm install / npm run build
   --skip-check               Ne lance pas la vérification post-install (--print-config)
   --ca-cert <chemin>         Certificat CA PEM pour le registre npm privé (NODE_EXTRA_CA_CERTS)
-  --registry <url>           URL du registre npm pour @pablo (défaut: Forgejo homelab)
+  --registry <url>           Registre npm optionnel pour @pablo (défaut: vide — dépendances GitHub)
 
 Paramètres de configuration (.env) :
   --glpi-url <url>           URL de l'instance GLPI (ex. https://glpi.exemple.fr)
@@ -186,6 +186,9 @@ setup_ca() {
 # 3. Garantir .npmrc pour le scope @pablo (@pablo/glpi-api)
 setup_npmrc() {
   if is_standalone_bundle; then
+    return
+  fi
+  if [[ -z "${NPM_REGISTRY:-}" ]]; then
     return
   fi
   if [[ ! -f ".npmrc" ]] || ! grep -q '^@pablo:registry=' .npmrc; then
