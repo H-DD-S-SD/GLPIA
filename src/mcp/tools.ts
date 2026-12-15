@@ -65,25 +65,29 @@ function jsonText(data: unknown): string {
   return JSON.stringify(data, null, 2);
 }
 
-function formatError(err: unknown): string {
+function errorResult(payload: unknown) {
+  return { content: [{ type: "text" as const, text: jsonText(payload) }], isError: true };
+}
+
+function formatError(err: unknown): ReturnType<typeof errorResult> {
   const appToken = diagnoseAppToken(err);
   if (appToken) {
-    return jsonText(appToken);
+    return errorResult(appToken);
   }
   if (err instanceof GlpiError) {
-    return jsonText({
+    return errorResult({
       error: err.code,
       status: err.status ?? null,
       message: err.message,
       details: err.detail ?? null,
     });
   }
-  return jsonText({ error: "INTERNAL_ERROR", message: err instanceof Error ? err.message : String(err) });
+  return errorResult({ error: "INTERNAL_ERROR", message: err instanceof Error ? err.message : String(err) });
 }
 
 function guard<TArgs, TCtx>(
-  fn: (args: TArgs, ctx: TCtx) => Promise<string>,
-): (args: TArgs, ctx: TCtx) => Promise<string> {
+  fn: (args: TArgs, ctx: TCtx) => Promise<unknown>,
+): (args: TArgs, ctx: TCtx) => Promise<unknown> {
   return async (args, ctx) => {
     try {
       return await fn(args, ctx);
@@ -91,6 +95,46 @@ function guard<TArgs, TCtx>(
       return formatError(e);
     }
   };
+}
+
+const PARAM_VALIDATION_MARKER = "__glpiaParamIssues";
+
+type Issue = { message?: string; path?: ReadonlyArray<unknown> };
+
+/**
+ * Unifie le canal d'erreur : au lieu de laisser FastMCP rejeter la validation
+ * de schéma en erreur JSON-RPC -32602 (que les agents confondent avec une
+ * panne), on accepte l'appel et on renvoie l'erreur dans l'enveloppe métier
+ * { error, message } avec isError: true. Le JSON Schema exposé dans tools/list
+ * reste celui du schéma Zod d'origine.
+ */
+function unifyValidation<T extends z.ZodTypeAny>(schema: T): T {
+  const original = (schema as unknown as { "~standard": { validate: (v: unknown) => Promise<{ value?: unknown; issues?: ReadonlyArray<Issue> }>; vendor?: string; version?: number } })["~standard"];
+  Object.defineProperty(schema, "~standard", {
+    configurable: true,
+    enumerable: false,
+    value: {
+      version: 1,
+      vendor: original.vendor,
+      validate: async (input: unknown) => {
+        const res = await original.validate(input);
+        if (res.issues && res.issues.length > 0) {
+          return { value: { [PARAM_VALIDATION_MARKER]: res.issues } };
+        }
+        return { value: res.value };
+      },
+    },
+  });
+  return schema;
+}
+
+function formatIssues(issues: ReadonlyArray<Issue>): string {
+  return issues
+    .map((i) => {
+      const path = (i.path ?? []).map((p) => (typeof p === "object" && p !== null && "key" in p ? String((p as { key: unknown }).key) : String(p))).join(".");
+      return path ? `${path}: ${i.message ?? "valeur invalide"}` : (i.message ?? "valeur invalide");
+    })
+    .join(" ; ");
 }
 
 /**
@@ -228,7 +272,7 @@ export function registerTools(server: FastMCP<McpAuthSession>, deps: ToolDeps): 
       readOnly?: boolean;
       destructive?: boolean;
       idempotent?: boolean;
-      execute: (args: z.infer<TParams>, ctx: { session?: McpAuthSession }) => Promise<string>;
+      execute: (args: z.infer<TParams>, ctx: { session?: McpAuthSession }) => Promise<unknown>;
     },
   ): void => {
     if (!enabledGroups.has(group)) return;
@@ -242,6 +286,20 @@ export function registerTools(server: FastMCP<McpAuthSession>, deps: ToolDeps): 
     }
     const readOnlyHint = def.readOnly ?? group === "read";
     registered.push(def.name);
+    unifyValidation(def.parameters);
+    const guarded = guard(def.execute);
+    const execute = async (args: z.infer<TParams>, ctx: { session?: McpAuthSession }) => {
+      const issues = (args as unknown as Record<string, unknown> | undefined)?.[PARAM_VALIDATION_MARKER] as
+        | ReadonlyArray<Issue>
+        | undefined;
+      if (issues) {
+        return errorResult({
+          error: "INVALID_INPUT",
+          message: `Paramètres invalides pour ${def.name} : ${formatIssues(issues)}`,
+        });
+      }
+      return guarded(args, ctx);
+    };
     server.addTool({
       name: def.name,
       description: def.description,
@@ -252,7 +310,7 @@ export function registerTools(server: FastMCP<McpAuthSession>, deps: ToolDeps): 
         idempotentHint: def.idempotent ?? readOnlyHint,
         openWorldHint: group === "read" || group === "write",
       },
-      execute: guard(def.execute),
+      execute,
     });
   };
 
@@ -980,6 +1038,11 @@ export function registerTools(server: FastMCP<McpAuthSession>, deps: ToolDeps): 
         .enum(["carlovers"])
         .optional()
         .describe("Préréglage : carlovers = incident, priorité normale, entité racine (0). Les champs explicites restent prioritaires ; le récap affiche les valeurs prises par défaut."),
+      requester_query: z
+        .string()
+        .min(1)
+        .optional()
+        .describe("Nom ou login de la personne qui a signalé l'incident : résolu via la recherche d'utilisateurs GLPI et posé comme demandeur. Incompatible avec users_id_recipient."),
       type: z.union([z.number().int().min(1).max(2), z.string()]).default(1).describe("1/incident ou 2/request"),
       priority: z.number().int().min(1).max(6).default(3).describe("Priorité (1..6)"),
       urgency: z.number().int().min(1).max(6).optional().describe("Urgence (1..6)"),
@@ -1015,6 +1078,39 @@ export function registerTools(server: FastMCP<McpAuthSession>, deps: ToolDeps): 
       }
       // Preset : demandeur = utilisateur courant si non précisé (évite un ticket sans demandeur).
       let recipientId = a.users_id_recipient;
+      if (a.requester_query !== undefined) {
+        if (a.users_id_recipient !== undefined) {
+          throw new GlpiError(
+            "INVALID_INPUT",
+            "Fournir requester_query OU users_id_recipient, pas les deux.",
+          );
+        }
+        const matches = await service.searchUsers(a.requester_query, 5);
+        if (matches.length === 0) {
+          throw new GlpiError(
+            "INVALID_INPUT",
+            `Aucun utilisateur GLPI trouvé pour requester_query="${a.requester_query}".`,
+          );
+        }
+        if (matches.length > 1) {
+          const list = matches
+            .map((u) => {
+              const m = u as unknown as Record<string, unknown>;
+              return `#${String(m["id"] ?? m["user_id"] ?? "?")} ${String(m["name"] ?? m["login"] ?? m["full_name"] ?? "")}`.trim();
+            })
+            .join(", ");
+          throw new GlpiError(
+            "INVALID_INPUT",
+            `requester_query="${a.requester_query}" correspond à plusieurs utilisateurs (${list}) : préciser le login exact ou passer users_id_recipient.`,
+          );
+        }
+        const u = matches[0] as unknown as Record<string, unknown>;
+        const uid = Number(u["id"] ?? u["user_id"]);
+        if (!Number.isFinite(uid)) {
+          throw new GlpiError("INVALID_INPUT", "Utilisateur trouvé sans identifiant exploitable.");
+        }
+        recipientId = uid;
+      }
       if (a.preset && recipientId === undefined) {
         try {
           const me = (await service.whoami()).user_id;
