@@ -283,7 +283,18 @@ export function registerTools(server: FastMCP<McpAuthSession>, deps: ToolDeps): 
     description:
       "Retourne l'identité de l'utilisateur GLPI authentifié par le user_token courant (user_id, login, nom complet, profil actif, profils disponibles, entités actives et accessibles).",
     parameters: z.object({}),
-    execute: async (_args, ctx) => jsonText(await userScopeOf(ctx).service.whoami()),
+    execute: async (_args, ctx) => {
+      const me = await userScopeOf(ctx).service.whoami();
+      const readonlyServer = config.writes.readOnly;
+      const readonlySession = Boolean(ctx?.session?.readOnly);
+      return jsonText({
+        ...me,
+        can_write: !readonlyServer && !readonlySession,
+        readonly: readonlyServer || readonlySession,
+        readonly_source: readonlyServer ? "server" : readonlySession ? "session" : null,
+        write_entity: me.default_entity ?? null,
+      });
+    },
   });
 
   // ===================== LECTURE — TICKETS =====================
@@ -849,7 +860,7 @@ export function registerTools(server: FastMCP<McpAuthSession>, deps: ToolDeps): 
     name: "glpi_events_pending",
     readOnly: true,
     description:
-      "Liste les événements GLPI enregistrés en attente de consommation.",
+      "Liste les événements GLPI enregistrés en attente de consommation. Alimenté par le collecteur de polling qui interroge GLPI toutes les GLPI_EVENT_POLL_INTERVAL secondes (désactivé si 0, cas par défaut : la liste reste vide). Flux optionnel pour suivre les tickets modifiés sans relancer une recherche ; la lecture directe des tickets n'en dépend pas.",
     parameters: z.object({
       agent: z.string().optional().describe("Filtrer sur une file d'agent spécifique"),
       limit: z.number().int().min(1).max(200).default(50),
@@ -862,7 +873,7 @@ export function registerTools(server: FastMCP<McpAuthSession>, deps: ToolDeps): 
 
   addTool("events", {
     name: "glpi_events_consume",
-    description: "Marque une liste d'IDs d'événements comme consommés afin qu'ils ne soient plus reproposés.",
+    description: "Marque une liste d'IDs d'événements comme consommés afin qu'ils ne soient plus reproposés par glpi_events_pending. Sans objet tant que le collecteur de polling n'est pas activé (GLPI_EVENT_POLL_INTERVAL > 0).",
     parameters: z.object({ ids: z.array(z.number().int().positive()).min(1) }),
     execute: async ({ ids }) => jsonText({ consumed: store.markConsumed(ids) }),
   });
@@ -895,8 +906,12 @@ export function registerTools(server: FastMCP<McpAuthSession>, deps: ToolDeps): 
     parameters: z.object({
       pending_id: z.string().uuid().optional(),
       pending_ids: z.array(z.string().uuid()).min(1).optional(),
+      verbose: z
+        .boolean()
+        .default(false)
+        .describe("Inclure le détail complet (récapitulatif) de chaque action dans la réponse ; false = résumé compact"),
     }),
-    execute: async ({ pending_id, pending_ids }, ctx) => {
+    execute: async ({ pending_id, pending_ids, verbose }, ctx) => {
       assertWritable(config, ctx.session);
       if (pending_id && pending_ids) {
         throw new GlpiError("INVALID_INPUT", "Fournir pending_id OU pending_ids, pas les deux.");
@@ -911,7 +926,17 @@ export function registerTools(server: FastMCP<McpAuthSession>, deps: ToolDeps): 
       return jsonText({
         executed: results.every((r) => r.ok),
         count: results.length,
-        results,
+        results: results.map((r) =>
+          verbose
+            ? r
+            : {
+                pending_id: r.pending_id,
+                kind: r.action?.kind ?? null,
+                summary: r.action?.summary ?? null,
+                ok: r.ok,
+                ...(r.ok ? { glpi_result: r.result } : { error: r.error }),
+              },
+        ),
       });
     },
   });
