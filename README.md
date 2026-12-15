@@ -175,18 +175,19 @@ Depuis GLPIA 0.4.2, l'outil en échec renvoie un diagnostic `GLPI_APP_TOKEN_MISS
 Voir [`.env.example`](.env.example) pour la liste complète des paramètres :
 - **Client GLPI** : `GLPI_URL`, `GLPI_VERSION`, `GLPI_API_PREFIX`, `GLPI_APP_TOKEN`, `GLPI_VERIFY_TLS`, `GLPI_TIMEOUT_MS`, `GLPI_AUTO_ELEVATE_PROFILE`, `GLPI_PROFILE_PREFERENCE`, `GLPI_ACTIVE_ENTITY_ID`, `GLPI_ACTIVE_ENTITY_RECURSIVE`, `GLPI_CACHE_TTL`, `GLPI_CACHE_MAX_ENTRIES`.
 - **Sorties LLM** : `GLPI_NAME_CACHE_TTL`, `GLPI_STRIP_HTML`, `GLPI_INCLUDE_RAW`, `GLPI_DEFAULT_LIMIT`, `GLPI_MAX_LIMIT`.
+- **Périmètre applicatif** : `GLPI_CARLOVERS_CATEGORY_ID` (ID de catégorie ITIL pour `scope:"carlovers"` et le preset `carlovers` ; vide = non configuré, `scope` renvoie alors `INVALID_INPUT`).
 - **Sécurité & écritures** : `GLPI_READONLY` (`true` par défaut), `GLPI_HIDE_WRITE_TOOLS_IN_READONLY`, `GLPI_PENDING_TTL`, `GLPI_DEFAULT_FOLLOWUP_PRIVATE`.
 - **Serveur MCP** : `MCP_SERVER_NAME`, `MCP_INSTRUCTIONS`, `MCP_TRANSPORT` (`httpStream` par défaut), `MCP_HTTP_HOST` (`127.0.0.1` par défaut), `MCP_HTTP_BIND` (`127.0.0.1` pour Docker Compose), `MCP_HTTP_PORT`, `MCP_HTTP_ENDPOINT`, `MCP_HTTP_STATELESS`, `MCP_AUTH_TOKEN`, `MCP_MAX_SCOPES` (`200`), `MCP_SCOPE_IDLE_TTL` (`1800`s), `MCP_ENABLED_TOOL_GROUPS`, `MCP_DISABLED_TOOLS`, `MCP_EXPOSE_RESOURCES`.
 - **Événements & logs** : `GLPI_DATA_DIR`, `GLPI_EVENT_POLL_INTERVAL` (`0`), `GLPI_EVENT_LOOKBACK`, `GLPI_EVENT_POLL_LIMIT`, `GLPI_EVENT_PRUNE_DAYS`, `LOG_LEVEL`.
 
-## Outils MCP exposés (56 outils — 100 % de `@pablo/glpi-api`)
+## Outils MCP exposés (57 outils — 100 % de `@pablo/glpi-api`)
 
 ### Lecture (35 outils — groupe `read`)
 | Outil | Rôle |
 | --- | --- |
 | `glpi_get_instance_info` | Diagnostic instance GLPI, session active, compteurs, mode lecture seule effectif et `mcp_config` sans secrets |
-| `glpi_whoami` | Identité GLPI complète de l'utilisateur courant (profil actif, profils, entité active, entités) |
-| `glpi_search_tickets` | Recherche multicritère de tickets (statuts/types par code ou nom, `mine`: requester/assignee/observer, dates, groupes, entité, catégorie) |
+| `glpi_whoami` | Identité GLPI complète de l'utilisateur courant (profil actif, profils, entités) + `can_write`, `readonly`, `readonly_source`, `write_entity` |
+| `glpi_search_tickets` | Recherche multicritère de tickets (statuts/types par code ou nom, `mine`: requester/assignee/observer, dates, groupes, entité, catégorie). `query_in`: `title` (défaut) / `description` / `both` (OR) ; `scope:"carlovers"` restreint à `GLPI_CARLOVERS_CATEGORY_ID` ; pagination `limit`/`offset` avec `count`, `total`, `has_more` ; `compact`, `enrich`, `include_content` pour économiser tokens/appels ; tri par défaut `date_mod DESC` |
 | `glpi_get_ticket` | Fiche complète d'un ticket (description texte clair, acteurs & groupes résolus, libellés) |
 | `glpi_get_ticket_timeline` | Timeline chronologique unifiée (suivis, tâches, solutions, documents, validations) |
 | `glpi_get_ticket_followups` | Suivis et notes privées d'un ticket |
@@ -220,16 +221,17 @@ Voir [`.env.example`](.env.example) pour la liste complète des paramètres :
 | `glpi_get_user_consumables` | Consommables attribués à un utilisateur (directs + via ses postes) |
 | `glpi_get_search_fields` | Découverte des options de recherche (`listSearchOptions`) d'un itemtype GLPI |
 
-### Écriture sécurisée en 2 temps (16 outils — groupe `write`, exige écriture autorisée)
+### Écriture sécurisée en 2 temps (17 outils — groupe `write`, exige écriture autorisée)
 | Outil | Rôle |
 | --- | --- |
-| `glpi_create_ticket_plan` | Prépare la création d'un ticket |
+| `glpi_create_ticket_plan` | Prépare la création d'un ticket. `preset:"carlovers"` = incident, priorité normale, entité 0, catégorie `GLPI_CARLOVERS_CATEGORY_ID`, demandeur = utilisateur courant (surchargeable). `requester_query` (nom/login) résout le demandeur via `glpi_search_users` ; ambigu ou introuvable → `INVALID_INPUT` |
 | `glpi_update_ticket_plan` | Prépare la modification d'un ticket (diff avant → après) |
 | `glpi_add_followup_plan` | Prépare un suivi public ou une note privée |
 | `glpi_update_followup_plan` | Prépare la modification d'un suivi existant |
 | `glpi_add_task_plan` | Prépare une tâche (`TicketTask`) |
 | `glpi_update_task_plan` | Prépare la modification d'une tâche existante |
 | `glpi_add_solution_plan` | Prépare une solution (`ITILSolution`) + clôture optionnelle |
+| `glpi_resolve_ticket_plan` | Prépare la résolution complète en un seul plan/confirmation : solution + statut cible (défaut résolu, `status:6` pour clore) + suivi optionnel ; refuse un ticket clos ; le résultat détaille chaque effet réussi/en échec |
 | `glpi_add_validation_plan` | Prépare une demande d'approbation (`TicketValidation`) |
 | `glpi_update_validation_plan` | Prépare la réponse à une demande d'approbation (accord/refus/commentaire) |
 | `glpi_assign_ticket_plan` | Prépare l'assignation utilisateurs/groupes (`assignee`, `requester`, `observer`) |
@@ -242,11 +244,11 @@ Voir [`.env.example`](.env.example) pour la liste complète des paramètres :
 
 ### Approbation (3 outils — groupe `approval`)
 - `glpi_pending_actions` : liste les actions préparées en attente pour la session courante.
-- `glpi_confirm_action` : exécute une action préparée (`pending_id`) après validation humaine.
-- `glpi_cancel_action` : annule une action préparée sans appeler GLPI.
+- `glpi_confirm_action` : exécute une action préparée (`pending_id`), ou plusieurs déjà en attente (`pending_ids`, libellé `pending_id` OU `pending_ids`). Réponse groupée compacte par défaut (`verbose:true` pour le détail). Codes d'erreur distincts `PENDING_NOT_FOUND`, `PENDING_EXPIRED`, `PENDING_ALREADY_USED`.
+- `glpi_cancel_action` : annule une action préparée sans appeler GLPI ; en cas de refus renvoie `{cancelled:false, reason}`.
 
 ### Événements (2 outils — groupe `events`)
-- `glpi_events_pending` : liste les événements non consommés en base SQLite.
+- `glpi_events_pending` : liste les événements non consommés en base SQLite (alimentés par le collecteur de polling `GLPI_EVENT_POLL_INTERVAL > 0` ; vide par défaut).
 - `glpi_events_consume` : marque des IDs d'événements comme consommés.
 
 ### Ressources MCP (`MCP_EXPOSE_RESOURCES=true`)
@@ -254,6 +256,19 @@ Voir [`.env.example`](.env.example) pour la liste complète des paramètres :
 - `glpi://tickets/{id}` : fiche normalisée d'un ticket (avec `user_token` utilisateur).
 - `glpi://tickets/{id}/timeline` : timeline chronologique d'un ticket (avec `user_token` utilisateur).
 - `glpi://events/pending` : événements en attente.
+
+## Format des erreurs (unifié pour les agents MCP)
+
+Toutes les erreurs d'outil — y compris les erreurs de paramètres (validation du schéma) — arrivent dans **la même enveloppe** MCP : résultat `isError: true` et texte JSON avec exactement les clés :
+
+```json
+{ "error": "INVALID_INPUT", "status": null, "message": "…", "details": null }
+```
+
+- `error` : `INVALID_INPUT` (paramètres invalides, dates/statuts inconnus, valeurs contradictoires), `PENDING_NOT_FOUND` / `PENDING_EXPIRED` / `PENDING_ALREADY_USED`, `READ_ONLY`, ou un code GLPI (`GLPI_APP_TOKEN_INVALID`, …).
+- `status` : code HTTP GLPI quand applicable, sinon `null`. `details` : détail GLPI brut ou `null`.
+- Seules exceptions **protocolaires** (pas des erreurs d'outil) : outil inconnu (`-32601`), erreur serveur interne.
+- Les appels nominaux ne portent pas `isError`.
 
 ## Tests
 
