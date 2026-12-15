@@ -421,7 +421,7 @@ export function registerTools(server: FastMCP<McpAuthSession>, deps: ToolDeps): 
       include_content: z
         .boolean()
         .default(false)
-        .describe("Ajoute la description de chaque ticket dans la liste (à réserver à compact=false)"),
+        .describe("Ajoute la description de chaque ticket dans la liste (à réserver à compact=false) : évite N appels glpi_get_ticket"),
       criteria: z
         .array(
           z.object({
@@ -937,11 +937,16 @@ export function registerTools(server: FastMCP<McpAuthSession>, deps: ToolDeps): 
     parameters: z.object({
       itemtype: z.string().min(1).describe("Type d'objet GLPI (ex. Ticket, Computer, User, Problem, Change)"),
       query: z.string().optional().describe("Filtre optionnel sur le nom ou le champ"),
+      compact: z
+        .boolean()
+        .default(false)
+        .describe("Sortie réduite : {id, name, field} seulement (utile pour parcourir les champs sans récupérer table/uid/datatype)"),
       limit: z.number().int().min(1).max(maxLimit).default(50),
     }),
-    execute: async ({ itemtype, query, limit }, ctx) => {
+    execute: async ({ itemtype, query, compact, limit }, ctx) => {
       const fields = await userScopeOf(ctx).service.getSearchOptions(itemtype, query, limit);
-      return jsonText({ itemtype, count: fields.length, fields });
+      const out = compact ? fields.map((f) => ({ id: f.id, name: f.name, field: f.field })) : fields;
+      return jsonText({ itemtype, count: out.length, fields: out });
     },
   });
 
@@ -1547,6 +1552,12 @@ export function registerTools(server: FastMCP<McpAuthSession>, deps: ToolDeps): 
         service.getTicket(ticket_id),
         service.resolver.label("User", validator_user_id),
       ]);
+      if (current.status?.id === 6) {
+        throw new GlpiError(
+          "INVALID_INPUT",
+          `Le ticket #${ticket_id} est clos : le rouvrir (glpi_update_ticket_plan) avant de demander une validation.`,
+        );
+      }
       const lines = [
         { field: "Ticket", from: "", to: `#${current.id} — ${current.title}` },
         { field: "Valideur", from: "", to: validatorName ? `${validatorName} (#${validator_user_id})` : `#${validator_user_id}` },

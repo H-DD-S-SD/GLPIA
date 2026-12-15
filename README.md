@@ -219,7 +219,7 @@ Voir [`.env.example`](.env.example) pour la liste complète des paramètres :
 | `glpi_get_computer_software` | Logiciels et versions installés sur un poste informatique |
 | `glpi_get_asset_info` | Vue synthétique d'un poste par serial/inventaire/nom + utilisateur + périphériques + consommables |
 | `glpi_get_user_consumables` | Consommables attribués à un utilisateur (directs + via ses postes) |
-| `glpi_get_search_fields` | Découverte des options de recherche (`listSearchOptions`) d'un itemtype GLPI |
+| `glpi_get_search_fields` | Découverte des options de recherche (`listSearchOptions`) d'un itemtype GLPI ; `query` filtre, `compact:true` réduit à `{id,name,field}` |
 
 ### Écriture sécurisée en 2 temps (17 outils — groupe `write`, exige écriture autorisée)
 | Outil | Rôle |
