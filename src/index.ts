@@ -1,6 +1,6 @@
 #!/usr/bin/env node
-import { join } from "node:path";
-import { realpathSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { readFileSync, realpathSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { FastMCP } from "fastmcp";
 import { GlpiClient, GlpiService } from "@pablo/glpi-api";
@@ -23,7 +23,18 @@ import {
   type McpAuthSession,
 } from "./mcp/scopes.js";
 
-export const GLPIA_VERSION = "0.4.2" as const;
+function readPackageVersion(): string {
+  try {
+    const pkgPath = join(dirname(fileURLToPath(import.meta.url)), "..", "package.json");
+    const pkg = JSON.parse(readFileSync(pkgPath, "utf8")) as { version?: unknown };
+    return typeof pkg.version === "string" && pkg.version ? pkg.version : "0.0.0";
+  } catch {
+    return "0.0.0";
+  }
+}
+
+// Dérivée de package.json : un seul endroit à mettre à jour lors d'une release.
+export const GLPIA_VERSION = (readPackageVersion().match(/^\d+\.\d+\.\d+/) ? readPackageVersion() : "0.0.0") as `${number}.${number}.${number}`;
 export const VERSION = GLPIA_VERSION;
 
 export {
