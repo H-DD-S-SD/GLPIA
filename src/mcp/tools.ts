@@ -380,7 +380,7 @@ export function registerTools(server: FastMCP<McpAuthSession>, deps: ToolDeps): 
       statuses: z
         .array(z.union([z.number().int().min(1).max(6), z.string()]))
         .optional()
-        .describe("Statuts GLPI : 1/new, 2/assigned, 3/processing, 4/waiting, 5/solved, 6/closed"),
+        .describe("Statuts GLPI : 1/new, 2/assigned, 3/processing, 4/waiting, 5/solved, 6/closed ; alias open (1-4) et closed (5-6) acceptés"),
       types: z
         .array(z.union([z.number().int().min(1).max(2), z.string()]))
         .optional()
