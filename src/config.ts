@@ -106,6 +106,9 @@ const RawConfigSchema = z.object({
   MCP_DISABLED_TOOLS: csvList([]),
   MCP_EXPOSE_RESOURCES: boolStr(true),
 
+  // --- Périmètre applicatif ---
+  GLPI_CARLOVERS_CATEGORY_ID: z.string().optional().default(""),
+
   // --- Événements & persistance ---
   GLPI_DATA_DIR: z.string().default("./data"),
   GLPI_EVENT_POLL_INTERVAL: intStr(0, 0),
@@ -140,6 +143,7 @@ export interface ResolvedConfig {
     includeRaw: boolean;
     defaultLimit: number;
     maxLimit: number;
+    carloversCategoryId: number | null;
   };
   writes: {
     readOnly: boolean;
@@ -235,6 +239,10 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ResolvedConfig
       includeRaw: c.GLPI_INCLUDE_RAW,
       defaultLimit,
       maxLimit,
+      carloversCategoryId:
+        c.GLPI_CARLOVERS_CATEGORY_ID.trim() !== "" && Number.isInteger(Number(c.GLPI_CARLOVERS_CATEGORY_ID))
+          ? Number(c.GLPI_CARLOVERS_CATEGORY_ID)
+          : null,
     },
     writes: {
       readOnly: c.GLPI_READONLY,

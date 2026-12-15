@@ -304,7 +304,15 @@ export function registerTools(server: FastMCP<McpAuthSession>, deps: ToolDeps): 
     description:
       "Recherche des tickets GLPI et renvoie une liste normalisée avec champs nommés et libellés humains. Supporte le raccourci multi-utilisateur `mine` (requester/assignee/observer), les filtres multiples (statuts/types par code ou nom), dates, entité, catégorie et critères avancés.",
     parameters: z.object({
-      query: z.string().optional().describe("Texte recherché dans le titre du ticket"),
+      query: z.string().optional().describe("Texte recherché (voir query_in pour la portée)"),
+      query_in: z
+        .enum(["title", "description", "both"])
+        .default("title")
+        .describe("Portée de query : title (défaut), description, ou both (OR titre/description)"),
+      scope: z
+        .enum(["carlovers"])
+        .optional()
+        .describe("Périmètre applicatif : carlovers = restreint à la catégorie ITIL configurée (GLPI_CARLOVERS_CATEGORY_ID)"),
       mine: z
         .enum(["requester", "assignee", "observer"])
         .optional()
@@ -395,9 +403,27 @@ export function registerTools(server: FastMCP<McpAuthSession>, deps: ToolDeps): 
           throw new GlpiError("INVALID_INPUT", `Type GLPI invalide dans types : "${String(tp)}"`);
         }
       }
+      let categoryId = a.category_id;
+      if (a.scope === "carlovers") {
+        const cid = config.service.carloversCategoryId;
+        if (cid === null) {
+          throw new GlpiError(
+            "INVALID_INPUT",
+            "Périmètre carlovers non configuré : renseigner GLPI_CARLOVERS_CATEGORY_ID (ID de la catégorie ITIL CarLovers) puis redémarrer.",
+          );
+        }
+        if (categoryId !== undefined && categoryId !== cid) {
+          throw new GlpiError(
+            "INVALID_INPUT",
+            `scope=carlovers impose category_id=${cid} (demandé : ${categoryId}).`,
+          );
+        }
+        categoryId = cid;
+      }
       const svc = userScopeOf(ctx).service;
       const page = await svc.searchTicketsPage({
         query: a.query,
+        queryIn: a.query_in,
         mine: a.mine,
         statuses: a.statuses,
         types: a.types,
@@ -408,7 +434,7 @@ export function registerTools(server: FastMCP<McpAuthSession>, deps: ToolDeps): 
         assignedToGroupId: a.assigned_to_group_id,
         requesterUserId: a.requester_user_id,
         observerUserId: a.observer_user_id,
-        categoryId: a.category_id,
+        categoryId,
         entityId: a.entity_id,
         dateFrom: a.date_from,
         dateTo: a.date_to,
@@ -977,8 +1003,15 @@ export function registerTools(server: FastMCP<McpAuthSession>, deps: ToolDeps): 
       if (a.preset && a.type === undefined) applied.push(`type=${service.typeLabel(typeCode)}`);
       if (a.preset && a.priority === undefined) applied.push(`priorité=${service.priorityLabel(priority)}`);
       if (a.preset && a.entities_id === undefined && entitiesId !== undefined) applied.push(`entité=#${entitiesId}`);
+      const presetCategoryId =
+        a.preset === "carlovers" ? config.service.carloversCategoryId ?? undefined : undefined;
+      const categoryId = a.itilcategories_id ?? presetCategoryId;
       if (a.preset && a.itilcategories_id === undefined) {
-        applied.push("catégorie non définie (à fournir via itilcategories_id)");
+        applied.push(
+          presetCategoryId !== undefined
+            ? `catégorie=#${presetCategoryId} (GLPI_CARLOVERS_CATEGORY_ID)`
+            : "catégorie non définie (à fournir via itilcategories_id)",
+        );
       }
       // Preset : demandeur = utilisateur courant si non précisé (évite un ticket sans demandeur).
       let recipientId = a.users_id_recipient;
@@ -1000,7 +1033,7 @@ export function registerTools(server: FastMCP<McpAuthSession>, deps: ToolDeps): 
       };
       if (a.urgency !== undefined) fields["urgency"] = a.urgency;
       if (a.impact !== undefined) fields["impact"] = a.impact;
-      if (a.itilcategories_id !== undefined) fields["itilcategories_id"] = a.itilcategories_id;
+      if (categoryId !== undefined) fields["itilcategories_id"] = categoryId;
       if (recipientId !== undefined) {
         fields["users_id_recipient"] = recipientId;
         fields["users_id_requester"] = recipientId;
@@ -1017,8 +1050,8 @@ export function registerTools(server: FastMCP<McpAuthSession>, deps: ToolDeps): 
         ...(applied.length > 0 ? [{ field: "Préréglage", from: "", to: applied.join(" ; ") }] : []),
         ...(a.urgency !== undefined ? [{ field: "Urgence", from: "", to: service.urgencyLabel(a.urgency) }] : []),
         ...(a.impact !== undefined ? [{ field: "Impact", from: "", to: service.impactLabel(a.impact) }] : []),
-        ...(a.itilcategories_id !== undefined
-          ? [{ field: "Catégorie", from: "", to: labeler("itilcategories_id", a.itilcategories_id) ?? `#${a.itilcategories_id}` }]
+        ...(categoryId !== undefined
+          ? [{ field: "Catégorie", from: "", to: labeler("itilcategories_id", categoryId) ?? `#${categoryId}` }]
           : []),
         ...(recipientId !== undefined
           ? [{ field: "Demandeur", from: "", to: labeler("users_id_recipient", recipientId) ?? `#${recipientId}` }]
