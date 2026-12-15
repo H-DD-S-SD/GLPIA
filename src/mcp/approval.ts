@@ -35,6 +35,8 @@ export class ApprovalStore {
   private pending = new Map<string, PendingAction>();
   /** Ids déjà exécutés (pour distinguer « déjà utilisé » de « inconnu »). */
   private consumed = new Set<string>();
+  /** Ids expirés (tombstone mémoire) pour distinguer « expiré » de « inconnu ». */
+  private expired = new Set<string>();
   private ttlMs: number;
 
   constructor(ttlSec: number) {
@@ -70,10 +72,17 @@ export class ApprovalStore {
       if (this.consumed.has(id)) {
         throw new GlpiError("PENDING_ALREADY_USED", `Action en attente déjà exécutée : ${id}`);
       }
+      if (this.expired.has(id)) {
+        throw new GlpiError(
+          "PENDING_EXPIRED",
+          `Action en attente expirée (délai de ${this.ttlMs / 1000}s dépassé) : ${id}`,
+        );
+      }
       throw new GlpiError("PENDING_NOT_FOUND", `Action en attente inconnue : ${id}`);
     }
     if (Date.now() > action.expiresAt) {
       this.pending.delete(id);
+      this.expired.add(id);
       throw new GlpiError(
         "PENDING_EXPIRED",
         `Action en attente expirée (délai de ${this.ttlMs / 1000}s dépassé) : ${id}`,
@@ -107,10 +116,17 @@ export class ApprovalStore {
         if (this.consumed.has(id)) {
           throw new GlpiError("PENDING_ALREADY_USED", `Action en attente déjà exécutée : ${id}`);
         }
+        if (this.expired.has(id)) {
+          throw new GlpiError(
+            "PENDING_EXPIRED",
+            `Action en attente expirée (délai de ${this.ttlMs / 1000}s dépassé) : ${id}`,
+          );
+        }
         throw new GlpiError("PENDING_NOT_FOUND", `Action en attente inconnue : ${id}`);
       }
       if (now > action.expiresAt) {
         this.pending.delete(id);
+        this.expired.add(id);
         throw new GlpiError(
           "PENDING_EXPIRED",
           `Action en attente expirée (délai de ${this.ttlMs / 1000}s dépassé) : ${id}`,
@@ -147,11 +163,16 @@ export class ApprovalStore {
     if (!action) {
       return {
         cancelled: false,
-        reason: this.consumed.has(id) ? "PENDING_ALREADY_USED" : "PENDING_NOT_FOUND",
+        reason: this.consumed.has(id)
+          ? "PENDING_ALREADY_USED"
+          : this.expired.has(id)
+            ? "PENDING_EXPIRED"
+            : "PENDING_NOT_FOUND",
       };
     }
     if (Date.now() > action.expiresAt) {
       this.pending.delete(id);
+      this.expired.add(id);
       return { cancelled: false, reason: "PENDING_EXPIRED" };
     }
     this.pending.delete(id);
@@ -171,7 +192,10 @@ export class ApprovalStore {
   private purgeExpired(): void {
     const now = Date.now();
     for (const [k, v] of this.pending) {
-      if (now > v.expiresAt) this.pending.delete(k);
+      if (now > v.expiresAt) {
+        this.pending.delete(k);
+        this.expired.add(k);
+      }
     }
   }
 

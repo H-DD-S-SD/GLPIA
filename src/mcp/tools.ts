@@ -962,7 +962,6 @@ export function registerTools(server: FastMCP<McpAuthSession>, deps: ToolDeps): 
           const me = (await service.whoami()).user_id;
           if (me !== null) {
             recipientId = me;
-            applied.push(`demandeur=utilisateur courant (#${me})`);
           }
         } catch {
           /* whoami indisponible : le ticket reste sans demandeur explicite */

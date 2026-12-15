@@ -97,3 +97,19 @@ test("ApprovalStore : cancel supprime sans exécuter", async () => {
   assert.equal(a.size, 0);
   assert.equal(executed, 0);
 });
+
+test("ApprovalStore : une action expirée reste reconnaissable (PENDING_EXPIRED) après purge", async () => {
+  const a = new ApprovalStore(1);
+  const staged = a.stage({
+    kind: "ticket.update",
+    summary: "test",
+    detail: "test",
+    execute: async () => ({ ok: true }),
+  });
+  await new Promise((r) => setTimeout(r, 1100));
+  // list() purge les entrées expirées : l'id doit rester identifiable comme expiré.
+  assert.equal(a.list().length, 0);
+  await assert.rejects(() => a.confirm(staged.id), /expirée/i);
+  const res = a.cancelWithReason(staged.id);
+  assert.deepEqual(res, { cancelled: false, reason: "PENDING_EXPIRED" });
+});
