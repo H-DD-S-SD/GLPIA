@@ -1577,9 +1577,20 @@ export function registerTools(server: FastMCP<McpAuthSession>, deps: ToolDeps): 
           : status === "refused"
             ? ValidationStatus.REFUSED
             : ValidationStatus.WAITING;
+      // GLPI (11 inclus) n'autorise que le valideur désigné à répondre : pour un
+      // autre utilisateur, le PUT répond 200 sans rien modifier. On le dit au plan.
+      const [validation, me] = await Promise.all([service.getValidation(validation_id), service.whoami()]);
+      const validator = validation.validator;
+      if (validator && me.user_id !== null && validator.id !== me.user_id) {
+        throw new GlpiError(
+          "INVALID_INPUT",
+          `Seul le valideur désigné (#${validator.id} ${validator.name}) peut répondre à la validation #${validation_id}. Utilisateur courant : #${me.user_id} (${me.login}). GLPI ignorerait silencieusement la mise à jour.`,
+        );
+      }
       const lines = [
-        { field: "Validation", from: "", to: `#${validation_id}` },
-        { field: "Décision", from: "", to: service.validationStatusLabel(code) },
+        { field: "Validation", from: "", to: `#${validation_id} — ticket #${validation.ticket_id}` },
+        { field: "Valideur", from: "", to: validator ? `${validator.name} (#${validator.id})` : "non résolu" },
+        { field: "Statut", from: validation.status?.label ?? "?", to: service.validationStatusLabel(code) },
         ...(comment ? [{ field: "Commentaire", from: "", to: `"${comment}"` }] : []),
       ];
       const staged = approval.stage({
