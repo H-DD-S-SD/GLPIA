@@ -362,7 +362,7 @@ export function registerTools(server: FastMCP<McpAuthSession>, deps: ToolDeps): 
   addTool("read", {
     name: "glpi_search_tickets",
     description:
-      "Recherche des tickets GLPI et renvoie une liste normalisée avec champs nommés et libellés humains. Supporte le raccourci multi-utilisateur `mine` (requester/assignee/observer), les filtres multiples (statuts/types par code ou nom), dates, entité, catégorie et critères avancés.",
+      "Recherche des tickets GLPI et renvoie une liste normalisée avec champs nommés et libellés humains. Supporte le raccourci multi-utilisateur `mine` (requester/assignee/observer/any), les filtres multiples (statuts/types par code, nom ou groupe open/closed), dates (`date_from`/`date_to` = date de création, `date_since` = dernière modification), entité, catégorie et critères avancés. La réponse porte `count`, `total` (nombre total correspondant) et `has_more` ; pour une vue de liste, `compact=true` réduit fortement la taille (id, titre, statut, demandeur, date), et `offset` pagine.",
     parameters: z.object({
       query: z.string().optional().describe("Texte recherché (voir query_in pour la portée)"),
       query_in: z
@@ -374,9 +374,9 @@ export function registerTools(server: FastMCP<McpAuthSession>, deps: ToolDeps): 
         .optional()
         .describe("Périmètre applicatif : app = restreint à la catégorie ITIL configurée (GLPI_DEFAULT_CATEGORY_ID)"),
       mine: z
-        .enum(["requester", "assignee", "observer"])
+        .enum(["requester", "assignee", "observer", "any"])
         .optional()
-        .describe("Filtre automatiquement sur les tickets de l'utilisateur courant selon son rôle"),
+        .describe("Filtre automatiquement sur les tickets de l'utilisateur courant selon son rôle ; any = tous rôles confondus (OR)"),
       statuses: z
         .array(z.union([z.number().int().min(1).max(6), z.string()]))
         .optional()
@@ -453,9 +453,14 @@ export function registerTools(server: FastMCP<McpAuthSession>, deps: ToolDeps): 
           throw new GlpiError("INVALID_INPUT", `Date invalide pour ${field} : "${value}" (attendu ISO ou YYYY-MM-DD HH:MM:SS)`);
         }
       }
+      const statusAliases = new Set(["open", "ouvert", "ouverts", "ouvertes", "closed", "clos", "close", "cloture", "clotures", "ferme", "fermes"]);
       for (const st of a.statuses ?? []) {
+        if (typeof st === "string" && statusAliases.has(st.trim().toLowerCase())) continue;
         if (parseStatusValue(st) === null) {
-          throw new GlpiError("INVALID_INPUT", `Statut GLPI invalide dans statuses : "${String(st)}"`);
+          throw new GlpiError(
+            "INVALID_INPUT",
+            `Statut GLPI invalide dans statuses : "${String(st)}" (codes 1-6, noms, ou open/closed)`,
+          );
         }
       }
       for (const tp of a.types ?? []) {

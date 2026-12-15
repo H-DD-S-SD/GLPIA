@@ -187,7 +187,7 @@ Voir [`.env.example`](.env.example) pour la liste complète des paramètres :
 | --- | --- |
 | `glpi_get_instance_info` | Diagnostic instance GLPI, session active, compteurs, mode lecture seule effectif et `mcp_config` sans secrets |
 | `glpi_whoami` | Identité GLPI complète de l'utilisateur courant (profil actif, profils, entités) + `can_write`, `readonly`, `readonly_source`, `write_entity` |
-| `glpi_search_tickets` | Recherche multicritère de tickets (statuts/types par code ou nom, `mine`: requester/assignee/observer, dates, groupes, entité, catégorie). `query_in`: `title` (défaut) / `description` / `both` (OR) ; `scope:"app"` restreint à `GLPI_DEFAULT_CATEGORY_ID` ; pagination `limit`/`offset` avec `count`, `total`, `has_more` ; `compact`, `enrich`, `include_content` pour économiser tokens/appels ; tri par défaut `date_mod DESC` |
+| `glpi_search_tickets` | Recherche multicritère de tickets (statuts/types par code ou nom, `mine`: requester/assignee/observer/any (any = OR des trois rôles), `statuses` accepte `open` (1-4) / `closed` (5-6), dates, groupes, entité, catégorie). `query_in`: `title` (défaut) / `description` / `both` (OR) ; `scope:"app"` restreint à `GLPI_DEFAULT_CATEGORY_ID` ; pagination `limit`/`offset` avec `count`, `total`, `has_more` ; `compact`, `enrich`, `include_content` pour économiser tokens/appels ; tri par défaut `date_mod DESC` |
 | `glpi_get_ticket` | Fiche complète d'un ticket (description texte clair, acteurs & groupes résolus, libellés) |
 | `glpi_get_ticket_timeline` | Timeline chronologique unifiée (suivis, tâches, solutions, documents, validations) |
 | `glpi_get_ticket_followups` | Suivis et notes privées d'un ticket |
