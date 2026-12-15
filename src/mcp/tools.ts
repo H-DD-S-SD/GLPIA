@@ -995,7 +995,7 @@ export function registerTools(server: FastMCP<McpAuthSession>, deps: ToolDeps): 
       verbose: z
         .boolean()
         .default(false)
-        .describe("Inclure le détail complet (récapitulatif) de chaque action dans la réponse ; false = résumé compact"),
+        .describe("Inclure le détail complet (récapitulatif) de chaque action dans la réponse ; false = résumé compact (pending_id, kind, summary, ok, glpi_result), pour un ou plusieurs pending_ids"),
     }),
     execute: async ({ pending_id, pending_ids, verbose }, ctx) => {
       assertWritable(config, ctx.session);
@@ -1006,7 +1006,18 @@ export function registerTools(server: FastMCP<McpAuthSession>, deps: ToolDeps): 
       if (ids.length === 0) throw new GlpiError("INVALID_INPUT", "Fournir pending_id ou pending_ids.");
       if (ids.length === 1) {
         const res = await userScopeOf(ctx).approval.confirm(ids[0]!);
-        return jsonText({ executed: true, action: res.action, glpi_result: res.result });
+        return jsonText(
+          verbose
+            ? { executed: true, action: res.action, glpi_result: res.result }
+            : {
+                executed: true,
+                pending_id: res.action.id,
+                kind: res.action.kind,
+                summary: res.action.summary,
+                ok: true,
+                glpi_result: res.result,
+              },
+        );
       }
       const results = await userScopeOf(ctx).approval.confirmMany(ids);
       return jsonText({
@@ -1217,7 +1228,9 @@ export function registerTools(server: FastMCP<McpAuthSession>, deps: ToolDeps): 
 
       const current = await service.getTicket(a.ticket_id);
       const labeler = await makeValueLabeler(service, updates);
-      const { lines, summary } = await describeTicketChange(service, current, updates, labeler);
+      const { lines: rawLines, summary } = await describeTicketChange(service, current, updates, labeler);
+      // Ne pas afficher les lignes sans changement (ex. catégorie identique).
+      const lines = rawLines.filter((l) => !(l.from !== "" && l.from === l.to));
       const staged = approval.stage({
         kind: "ticket.update",
         summary,
