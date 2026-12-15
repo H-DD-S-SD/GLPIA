@@ -295,7 +295,9 @@ export function registerTools(server: FastMCP<McpAuthSession>, deps: ToolDeps): 
       if (issues) {
         return errorResult({
           error: "INVALID_INPUT",
+          status: null,
           message: `Paramètres invalides pour ${def.name} : ${formatIssues(issues)}`,
+          details: null,
         });
       }
       return guarded(args, ctx);
