@@ -1,6 +1,6 @@
 {
   "name": "glpia",
-  "version": "0.5.1",
+  "version": "0.5.2",
   "description": "GLPIA - Serveur MCP personnalisable pour GLPI (wrapper @pablo/glpi-api, lecture/écriture sécurisée, événements, sorties LLM lisibles)",
   "type": "module",
   "main": "dist/index.js",

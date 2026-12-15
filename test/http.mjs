@@ -119,7 +119,7 @@ function parseSseData(body) {
     });
     assert.equal(toolsRes.status, 200);
     const toolsJson = parseSseData(await toolsRes.text());
-    assert.equal(toolsJson.result.tools.length, 56, "56 outils attendus");
+    assert.equal(toolsJson.result.tools.length, 57, "57 outils attendus");
 
     const sseCtrl = new AbortController();
     const sseTimer = setTimeout(() => sseCtrl.abort(), 500);
