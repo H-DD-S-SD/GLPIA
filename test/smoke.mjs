@@ -1,5 +1,5 @@
 // Smoke test MCP : démarre le serveur compilé (dist/index.js --stdio) et vérifie
-// le handshake stdio, l'enregistrement des 56 outils et l'erreur explicite MISSING_USER_TOKEN.
+// le handshake stdio, l'enregistrement des 57 outils et l'erreur explicite MISSING_USER_TOKEN.
 import { spawn } from "node:child_process";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -117,8 +117,9 @@ try {
     "glpi_pending_actions",
     "glpi_cancel_action",
     "glpi_confirm_action",
-    // Write 2-phase (16)
+    // Write 2-phase (17)
     "glpi_create_ticket_plan",
+    "glpi_resolve_ticket_plan",
     "glpi_update_ticket_plan",
     "glpi_add_followup_plan",
     "glpi_update_followup_plan",
@@ -178,7 +179,7 @@ try {
     process.exit(1);
   }
 
-  log("SMOKE TEST OK (56 outils + MISSING_USER_TOKEN)");
+  log("SMOKE TEST OK (57 outils + MISSING_USER_TOKEN)");
   clearTimeout(timeout);
   child.kill();
   process.exit(0);
