@@ -358,6 +358,32 @@ export function registerTools(server: FastMCP<McpAuthSession>, deps: ToolDeps): 
         .describe("Critères de recherche GLPI avancés complémentaires (voir glpi_get_search_fields)"),
     }),
     execute: async (a, ctx) => {
+      if (a.compact && a.include_content) {
+        throw new GlpiError(
+          "INVALID_INPUT",
+          "include_content=true est incompatible avec compact=true : demander l'un ou l'autre.",
+        );
+      }
+      const dateRe = /^\d{4}-\d{2}-\d{2}([ T]\d{2}:\d{2}(:\d{2})?)?$/;
+      for (const [field, value] of [
+        ["date_from", a.date_from],
+        ["date_to", a.date_to],
+        ["date_since", a.date_since],
+      ] as const) {
+        if (value !== undefined && !dateRe.test(value) && Number.isNaN(Date.parse(value))) {
+          throw new GlpiError("INVALID_INPUT", `Date invalide pour ${field} : "${value}" (attendu ISO ou YYYY-MM-DD HH:MM:SS)`);
+        }
+      }
+      for (const st of a.statuses ?? []) {
+        if (parseStatusValue(st) === null) {
+          throw new GlpiError("INVALID_INPUT", `Statut GLPI invalide dans statuses : "${String(st)}"`);
+        }
+      }
+      for (const tp of a.types ?? []) {
+        if (parseTypeValue(tp) === null) {
+          throw new GlpiError("INVALID_INPUT", `Type GLPI invalide dans types : "${String(tp)}"`);
+        }
+      }
       const svc = userScopeOf(ctx).service;
       const page = await svc.searchTicketsPage({
         query: a.query,
@@ -859,7 +885,7 @@ export function registerTools(server: FastMCP<McpAuthSession>, deps: ToolDeps): 
     description: "Annule une action d'écriture en attente (sans aucun appel vers GLPI).",
     parameters: z.object({ pending_id: z.string().uuid() }),
     execute: async ({ pending_id }, ctx) =>
-      jsonText({ cancelled: optionalScopeOf(ctx).approval.cancel(pending_id), pending_id }),
+      jsonText({ ...optionalScopeOf(ctx).approval.cancelWithReason(pending_id), pending_id }),
   });
 
   addTool("approval", {
@@ -872,6 +898,9 @@ export function registerTools(server: FastMCP<McpAuthSession>, deps: ToolDeps): 
     }),
     execute: async ({ pending_id, pending_ids }, ctx) => {
       assertWritable(config, ctx.session);
+      if (pending_id && pending_ids) {
+        throw new GlpiError("INVALID_INPUT", "Fournir pending_id OU pending_ids, pas les deux.");
+      }
       const ids = [...(pending_id ? [pending_id] : []), ...(pending_ids ?? [])];
       if (ids.length === 0) throw new GlpiError("INVALID_INPUT", "Fournir pending_id ou pending_ids.");
       if (ids.length === 1) {
@@ -920,10 +949,25 @@ export function registerTools(server: FastMCP<McpAuthSession>, deps: ToolDeps): 
       const typeCode = parseTypeValue(a.type) ?? presetDefaults.type ?? 1;
       const priority = a.priority ?? presetDefaults.priority ?? 3;
       const entitiesId = a.entities_id ?? presetDefaults.entities_id;
-      if (a.preset && a.type === undefined) applied.push(`type=${service.typeLabel(typeCode)} (preset)`);
-      if (a.preset && a.priority === undefined) applied.push(`priorité=${service.priorityLabel(priority)} (preset)`);
-      if (a.preset && a.entities_id === undefined && entitiesId !== undefined) applied.push(`entité=#${entitiesId} (preset)`);
-      if (a.itilcategories_id === undefined) applied.push("catégorie=non définie (à fournir via itilcategories_id)");
+      if (a.preset && a.type === undefined) applied.push(`type=${service.typeLabel(typeCode)}`);
+      if (a.preset && a.priority === undefined) applied.push(`priorité=${service.priorityLabel(priority)}`);
+      if (a.preset && a.entities_id === undefined && entitiesId !== undefined) applied.push(`entité=#${entitiesId}`);
+      if (a.preset && a.itilcategories_id === undefined) {
+        applied.push("catégorie non définie (à fournir via itilcategories_id)");
+      }
+      // Preset : demandeur = utilisateur courant si non précisé (évite un ticket sans demandeur).
+      let recipientId = a.users_id_recipient;
+      if (a.preset && recipientId === undefined) {
+        try {
+          const me = (await service.whoami()).user_id;
+          if (me !== null) {
+            recipientId = me;
+            applied.push(`demandeur=utilisateur courant (#${me})`);
+          }
+        } catch {
+          /* whoami indisponible : le ticket reste sans demandeur explicite */
+        }
+      }
       const fields: Record<string, unknown> = {
         name: a.name,
         content: a.content,
@@ -933,9 +977,9 @@ export function registerTools(server: FastMCP<McpAuthSession>, deps: ToolDeps): 
       if (a.urgency !== undefined) fields["urgency"] = a.urgency;
       if (a.impact !== undefined) fields["impact"] = a.impact;
       if (a.itilcategories_id !== undefined) fields["itilcategories_id"] = a.itilcategories_id;
-      if (a.users_id_recipient !== undefined) {
-        fields["users_id_recipient"] = a.users_id_recipient;
-        fields["users_id_requester"] = a.users_id_recipient;
+      if (recipientId !== undefined) {
+        fields["users_id_recipient"] = recipientId;
+        fields["users_id_requester"] = recipientId;
       }
       if (a.users_id_assign !== undefined) fields["users_id_assign"] = a.users_id_assign;
       if (a.groups_id_assign !== undefined) fields["groups_id_assign"] = a.groups_id_assign;
@@ -952,8 +996,8 @@ export function registerTools(server: FastMCP<McpAuthSession>, deps: ToolDeps): 
         ...(a.itilcategories_id !== undefined
           ? [{ field: "Catégorie", from: "", to: labeler("itilcategories_id", a.itilcategories_id) ?? `#${a.itilcategories_id}` }]
           : []),
-        ...(a.users_id_recipient !== undefined
-          ? [{ field: "Demandeur", from: "", to: labeler("users_id_recipient", a.users_id_recipient) ?? `#${a.users_id_recipient}` }]
+        ...(recipientId !== undefined
+          ? [{ field: "Demandeur", from: "", to: labeler("users_id_recipient", recipientId) ?? `#${recipientId}` }]
           : []),
         ...(a.users_id_assign !== undefined
           ? [{ field: "Technicien", from: "", to: labeler("users_id_assign", a.users_id_assign) ?? `#${a.users_id_assign}` }]
@@ -1268,6 +1312,9 @@ export function registerTools(server: FastMCP<McpAuthSession>, deps: ToolDeps): 
       const targetStatus = a.status === undefined ? 5 : parseStatusValue(a.status);
       if (targetStatus === null) throw new GlpiError("INVALID_INPUT", `Statut GLPI invalide : ${String(a.status)}`);
       const current = await service.getTicket(a.ticket_id);
+      if (current.status?.id === 6) {
+        throw new GlpiError("INVALID_INPUT", `Le ticket #${a.ticket_id} est clos : le rouvrir (glpi_update_ticket_plan) avant de le résoudre.`);
+      }
       const priv = a.is_private ?? config.writes.defaultFollowupPrivate;
       const lines = [
         ...describeSolution(
@@ -1275,8 +1322,8 @@ export function registerTools(server: FastMCP<McpAuthSession>, deps: ToolDeps): 
           a.solution,
           { approvalStatus: a.approval_status, closeTicket: targetStatus === 6 },
           service,
-        ),
-        { field: "Statut cible", from: current.status?.label ?? "?", to: service.statusLabel(targetStatus) },
+        ).filter((l) => l.field !== "Statut du ticket"),
+        { field: "Statut du ticket", from: current.status?.label ?? "?", to: service.statusLabel(targetStatus) },
         ...(a.followup ? describeFollowup(current, a.followup, priv) : []),
       ];
       const staged = approval.stage({
@@ -1397,6 +1444,29 @@ export function registerTools(server: FastMCP<McpAuthSession>, deps: ToolDeps): 
       }
       const { service, approval } = userScopeOf(ctx);
       const type = roleToTicketUserType(role) ?? TicketUserType.ASSIGNEE;
+      // Valider l'existence des acteurs AVANT de proposer le plan.
+      const missingGroups: number[] = [];
+      for (const gid of groups_id ?? []) {
+        try {
+          await service.getGroup(gid);
+        } catch {
+          missingGroups.push(gid);
+        }
+      }
+      if (missingGroups.length > 0) {
+        throw new GlpiError("INVALID_INPUT", `Groupe(s) GLPI inexistant(s) : ${missingGroups.map((id) => `#${id}`).join(", ")}`);
+      }
+      const missingUsers: number[] = [];
+      for (const uid of users_id ?? []) {
+        try {
+          await service.getUser(uid);
+        } catch {
+          missingUsers.push(uid);
+        }
+      }
+      if (missingUsers.length > 0) {
+        throw new GlpiError("INVALID_INPUT", `Utilisateur(s) GLPI inexistant(s) : ${missingUsers.map((id) => `#${id}`).join(", ")}`);
+      }
       const current = await service.getTicket(ticket_id);
       const labeler = await makeAssignmentLabeler(service, { users_id, groups_id });
       const { lines, summary } = describeAssignment(

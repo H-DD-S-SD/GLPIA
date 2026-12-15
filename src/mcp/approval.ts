@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { GlpiError } from "@pablo/glpi-api";
 
 export interface PendingAction {
   id: string;
@@ -32,6 +33,8 @@ export interface PendingActionView {
  */
 export class ApprovalStore {
   private pending = new Map<string, PendingAction>();
+  /** Ids déjà exécutés (pour distinguer « déjà utilisé » de « inconnu »). */
+  private consumed = new Set<string>();
   private ttlMs: number;
 
   constructor(ttlSec: number) {
@@ -64,13 +67,20 @@ export class ApprovalStore {
   async confirm(id: string): Promise<{ result: unknown; action: PendingActionView }> {
     const action = this.pending.get(id);
     if (!action) {
-      throw new Error(`Action en attente inconnue ou déjà traitée : ${id}`);
+      if (this.consumed.has(id)) {
+        throw new GlpiError("PENDING_ALREADY_USED", `Action en attente déjà exécutée : ${id}`);
+      }
+      throw new GlpiError("PENDING_NOT_FOUND", `Action en attente inconnue : ${id}`);
     }
     if (Date.now() > action.expiresAt) {
       this.pending.delete(id);
-      throw new Error(`Action en attente expirée (délai de ${this.ttlMs / 1000}s dépassé) : ${id}`);
+      throw new GlpiError(
+        "PENDING_EXPIRED",
+        `Action en attente expirée (délai de ${this.ttlMs / 1000}s dépassé) : ${id}`,
+      );
     }
     this.pending.delete(id);
+    this.consumed.add(id);
     const result = await action.execute();
     return { result, action: this.toView(action) };
   }
@@ -94,17 +104,24 @@ export class ApprovalStore {
     for (const id of ids) {
       const action = this.pending.get(id);
       if (!action) {
-        throw new Error(`Action en attente inconnue ou déjà traitée : ${id}`);
+        if (this.consumed.has(id)) {
+          throw new GlpiError("PENDING_ALREADY_USED", `Action en attente déjà exécutée : ${id}`);
+        }
+        throw new GlpiError("PENDING_NOT_FOUND", `Action en attente inconnue : ${id}`);
       }
       if (now > action.expiresAt) {
         this.pending.delete(id);
-        throw new Error(`Action en attente expirée (délai de ${this.ttlMs / 1000}s dépassé) : ${id}`);
+        throw new GlpiError(
+          "PENDING_EXPIRED",
+          `Action en attente expirée (délai de ${this.ttlMs / 1000}s dépassé) : ${id}`,
+        );
       }
     }
     const out: Array<{ pending_id: string; ok: boolean; action?: PendingActionView; result?: unknown; error?: string }> = [];
     for (const id of ids) {
       const action = this.pending.get(id)!;
       this.pending.delete(id);
+      this.consumed.add(id);
       try {
         const result = await action.execute();
         out.push({ pending_id: id, ok: true, action: this.toView(action), result });
@@ -122,6 +139,23 @@ export class ApprovalStore {
 
   cancel(id: string): boolean {
     return this.pending.delete(id);
+  }
+
+  /** Annule une action en attente et explique pourquoi si elle est introuvable. */
+  cancelWithReason(id: string): { cancelled: boolean; reason?: string } {
+    const action = this.pending.get(id);
+    if (!action) {
+      return {
+        cancelled: false,
+        reason: this.consumed.has(id) ? "PENDING_ALREADY_USED" : "PENDING_NOT_FOUND",
+      };
+    }
+    if (Date.now() > action.expiresAt) {
+      this.pending.delete(id);
+      return { cancelled: false, reason: "PENDING_EXPIRED" };
+    }
+    this.pending.delete(id);
+    return { cancelled: true };
   }
 
   list(): PendingActionView[] {
