@@ -370,9 +370,9 @@ export function registerTools(server: FastMCP<McpAuthSession>, deps: ToolDeps): 
         .default("title")
         .describe("Portée de query : title (défaut), description, ou both (OR titre/description)"),
       scope: z
-        .enum(["carlovers"])
+        .enum(["app"])
         .optional()
-        .describe("Périmètre applicatif : carlovers = restreint à la catégorie ITIL configurée (GLPI_CARLOVERS_CATEGORY_ID)"),
+        .describe("Périmètre applicatif : app = restreint à la catégorie ITIL configurée (GLPI_DEFAULT_CATEGORY_ID)"),
       mine: z
         .enum(["requester", "assignee", "observer"])
         .optional()
@@ -464,18 +464,18 @@ export function registerTools(server: FastMCP<McpAuthSession>, deps: ToolDeps): 
         }
       }
       let categoryId = a.category_id;
-      if (a.scope === "carlovers") {
-        const cid = config.service.carloversCategoryId;
+      if (a.scope === "app") {
+        const cid = config.service.defaultCategoryId;
         if (cid === null) {
           throw new GlpiError(
             "INVALID_INPUT",
-            "Périmètre carlovers non configuré : renseigner GLPI_CARLOVERS_CATEGORY_ID (ID de la catégorie ITIL CarLovers) puis redémarrer.",
+            "Périmètre app non configuré : renseigner GLPI_DEFAULT_CATEGORY_ID (ID de la catégorie ITIL applicative) puis redémarrer.",
           );
         }
         if (categoryId !== undefined && categoryId !== cid) {
           throw new GlpiError(
             "INVALID_INPUT",
-            `scope=carlovers impose category_id=${cid} (demandé : ${categoryId}).`,
+            `scope=app impose category_id=${cid} (demandé : ${categoryId}).`,
           );
         }
         categoryId = cid;
@@ -1048,9 +1048,9 @@ export function registerTools(server: FastMCP<McpAuthSession>, deps: ToolDeps): 
       name: z.string().min(1).describe("Titre du ticket"),
       content: z.string().min(1).describe("Description du ticket"),
       preset: z
-        .enum(["carlovers"])
+        .enum(["app"])
         .optional()
-        .describe("Préréglage : carlovers = incident, priorité normale, entité racine (0). Les champs explicites restent prioritaires ; le récap affiche les valeurs prises par défaut."),
+        .describe("Préréglage : app = incident, priorité normale, entité racine (0), catégorie par défaut si configurée. Les champs explicites restent prioritaires ; le récap affiche les valeurs prises par défaut."),
       requester_query: z
         .string()
         .min(1)
@@ -1070,9 +1070,9 @@ export function registerTools(server: FastMCP<McpAuthSession>, deps: ToolDeps): 
       assertWritable(config, ctx.session);
       const { service, approval } = userScopeOf(ctx);
       const applied: string[] = [];
-      // Préréglage « carlovers » : ne remplace jamais une valeur explicite.
+      // Préréglage « app » : ne remplace jamais une valeur explicite.
       const presetDefaults =
-        a.preset === "carlovers" ? { type: 1, priority: 3, entities_id: 0 } : {};
+        a.preset === "app" ? { type: 1, priority: 3, entities_id: 0 } : {};
       const typeCode = parseTypeValue(a.type) ?? presetDefaults.type ?? 1;
       const priority = a.priority ?? presetDefaults.priority ?? 3;
       const entitiesId = a.entities_id ?? presetDefaults.entities_id;
@@ -1080,12 +1080,12 @@ export function registerTools(server: FastMCP<McpAuthSession>, deps: ToolDeps): 
       if (a.preset && a.priority === undefined) applied.push(`priorité=${service.priorityLabel(priority)}`);
       if (a.preset && a.entities_id === undefined && entitiesId !== undefined) applied.push(`entité=#${entitiesId}`);
       const presetCategoryId =
-        a.preset === "carlovers" ? config.service.carloversCategoryId ?? undefined : undefined;
+        a.preset === "app" ? config.service.defaultCategoryId ?? undefined : undefined;
       const categoryId = a.itilcategories_id ?? presetCategoryId;
       if (a.preset && a.itilcategories_id === undefined) {
         applied.push(
           presetCategoryId !== undefined
-            ? `catégorie=#${presetCategoryId} (GLPI_CARLOVERS_CATEGORY_ID)`
+            ? `catégorie=#${presetCategoryId} (GLPI_DEFAULT_CATEGORY_ID)`
             : "catégorie non définie (à fournir via itilcategories_id)",
         );
       }
