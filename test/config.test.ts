@@ -88,7 +88,7 @@ test("publicConfigView n'expose aucun secret et ne référence aucun user_token 
   assert.equal(mcp["scope_idle_ttl_sec"], 1800);
 });
 
-test("registerTools expose les 56 outils et respecte groupes, désactivations et GLPI_HIDE_WRITE_TOOLS_IN_READONLY", () => {
+test("registerTools expose les 57 outils et respecte groupes, désactivations et GLPI_HIDE_WRITE_TOOLS_IN_READONLY", () => {
   const makeServer = (env: Record<string, string>) => {
     const cfg = loadConfig({ GLPI_URL: "https://glpi.exemple.fr", ...env });
     const client = new GlpiClient(toGlpiClientConfig(cfg));
@@ -102,7 +102,7 @@ test("registerTools expose les 56 outils et respecte groupes, désactivations et
   };
 
   const all = makeServer({});
-  assert.equal(all.length, 56, "56 outils complets attendus par défaut (35 read + 2 events + 3 approval + 16 write)");
+  assert.equal(all.length, 57, "57 outils complets attendus par défaut (35 read + 2 events + 3 approval + 17 write)");
   assert.equal(all.includes("glpi_whoami"), true);
   assert.equal(all.includes("glpi_search_knowbase"), true);
   assert.equal(all.includes("glpi_search_problems"), true);

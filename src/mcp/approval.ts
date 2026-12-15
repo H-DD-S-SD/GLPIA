@@ -75,6 +75,51 @@ export class ApprovalStore {
     return { result, action: this.toView(action) };
   }
 
+  /**
+   * Confirme plusieurs actions en attente. Tous les ids doivent être déjà en
+   * attente (aucun plan implicite) ; sinon rien n'est exécuté. Chaque action
+   * est ensuite exécutée séparément et une erreur d'exécution est rapportée
+   * pour l'action concernée sans masquer les autres.
+   */
+  async confirmMany(ids: string[]): Promise<
+    Array<{
+      pending_id: string;
+      ok: boolean;
+      action?: PendingActionView;
+      result?: unknown;
+      error?: string;
+    }>
+  > {
+    const now = Date.now();
+    for (const id of ids) {
+      const action = this.pending.get(id);
+      if (!action) {
+        throw new Error(`Action en attente inconnue ou déjà traitée : ${id}`);
+      }
+      if (now > action.expiresAt) {
+        this.pending.delete(id);
+        throw new Error(`Action en attente expirée (délai de ${this.ttlMs / 1000}s dépassé) : ${id}`);
+      }
+    }
+    const out: Array<{ pending_id: string; ok: boolean; action?: PendingActionView; result?: unknown; error?: string }> = [];
+    for (const id of ids) {
+      const action = this.pending.get(id)!;
+      this.pending.delete(id);
+      try {
+        const result = await action.execute();
+        out.push({ pending_id: id, ok: true, action: this.toView(action), result });
+      } catch (err) {
+        out.push({
+          pending_id: id,
+          ok: false,
+          action: this.toView(action),
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+    return out;
+  }
+
   cancel(id: string): boolean {
     return this.pending.delete(id);
   }

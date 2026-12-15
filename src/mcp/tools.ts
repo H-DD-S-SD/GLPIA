@@ -330,6 +330,19 @@ export function registerTools(server: FastMCP<McpAuthSession>, deps: ToolDeps): 
       sort: z.string().optional().describe("Champ de tri (ex. id, date, date_mod, priority, status)"),
       order: z.enum(["ASC", "DESC"]).default("DESC").describe("Sens du tri"),
       limit: z.number().int().min(1).max(maxLimit).default(defaultLimit),
+      offset: z.number().int().min(0).default(0).describe("Décalage de pagination (tickets à ignorer avant `limit`)"),
+      enrich: z
+        .boolean()
+        .default(true)
+        .describe("Résout les ids en libellés humains ; false = refs en `#id` (moins d'appels GLPI)"),
+      compact: z
+        .boolean()
+        .default(false)
+        .describe("Sortie compacte : une entrée par ticket (id, titre, statut, demandeur, date_mod) pour économiser des tokens"),
+      include_content: z
+        .boolean()
+        .default(false)
+        .describe("Ajoute la description de chaque ticket dans la liste (à réserver à compact=false)"),
       criteria: z
         .array(
           z.object({
@@ -345,7 +358,8 @@ export function registerTools(server: FastMCP<McpAuthSession>, deps: ToolDeps): 
         .describe("Critères de recherche GLPI avancés complémentaires (voir glpi_get_search_fields)"),
     }),
     execute: async (a, ctx) => {
-      const tickets = await userScopeOf(ctx).service.searchTickets({
+      const svc = userScopeOf(ctx).service;
+      const page = await svc.searchTicketsPage({
         query: a.query,
         mine: a.mine,
         statuses: a.statuses,
@@ -365,9 +379,31 @@ export function registerTools(server: FastMCP<McpAuthSession>, deps: ToolDeps): 
         sort: a.sort,
         order: a.order,
         limit: a.limit,
+        offset: a.offset,
+        enrich: a.enrich,
         criteria: a.criteria,
       });
-      return jsonText({ count: tickets.length, tickets });
+      let tickets: unknown[] = page.tickets;
+      if (a.include_content && !a.compact) {
+        tickets = await Promise.all(
+          page.tickets.map(async (t) => ({ ...t, content: (await svc.getTicket(t.id)).content })),
+        );
+      }
+      if (a.compact) {
+        tickets = page.tickets.map((t) => ({
+          id: t.id,
+          title: t.title,
+          status: t.status?.label ?? null,
+          requester: t.requesters[0]?.name ?? null,
+          updated_at: t.updated_at,
+        }));
+      }
+      return jsonText({
+        count: tickets.length,
+        total: page.totalcount,
+        has_more: page.has_more,
+        tickets,
+      });
     },
   });
 
@@ -829,12 +865,25 @@ export function registerTools(server: FastMCP<McpAuthSession>, deps: ToolDeps): 
   addTool("approval", {
     name: "glpi_confirm_action",
     description:
-      "Exécute réellement une action d'écriture préparée par un outil *_plan. À N'APPELER QU'APRÈS confirmation explicite de l'utilisateur sur le récapitulatif.",
-    parameters: z.object({ pending_id: z.string().uuid() }),
-    execute: async ({ pending_id }, ctx) => {
+      "Exécute réellement une action d'écriture préparée par un outil *_plan. À N'APPELER QU'APRÈS confirmation explicite de l'utilisateur sur le récapitulatif. `pending_ids` permet de confirmer plusieurs actions déjà en attente en un appel (aucun plan implicite).",
+    parameters: z.object({
+      pending_id: z.string().uuid().optional(),
+      pending_ids: z.array(z.string().uuid()).min(1).optional(),
+    }),
+    execute: async ({ pending_id, pending_ids }, ctx) => {
       assertWritable(config, ctx.session);
-      const res = await userScopeOf(ctx).approval.confirm(pending_id);
-      return jsonText({ executed: true, action: res.action, glpi_result: res.result });
+      const ids = [...(pending_id ? [pending_id] : []), ...(pending_ids ?? [])];
+      if (ids.length === 0) throw new GlpiError("INVALID_INPUT", "Fournir pending_id ou pending_ids.");
+      if (ids.length === 1) {
+        const res = await userScopeOf(ctx).approval.confirm(ids[0]!);
+        return jsonText({ executed: true, action: res.action, glpi_result: res.result });
+      }
+      const results = await userScopeOf(ctx).approval.confirmMany(ids);
+      return jsonText({
+        executed: results.every((r) => r.ok),
+        count: results.length,
+        results,
+      });
     },
   });
 
@@ -847,6 +896,10 @@ export function registerTools(server: FastMCP<McpAuthSession>, deps: ToolDeps): 
     parameters: z.object({
       name: z.string().min(1).describe("Titre du ticket"),
       content: z.string().min(1).describe("Description du ticket"),
+      preset: z
+        .enum(["carlovers"])
+        .optional()
+        .describe("Préréglage : carlovers = incident, priorité normale, entité racine (0). Les champs explicites restent prioritaires ; le récap affiche les valeurs prises par défaut."),
       type: z.union([z.number().int().min(1).max(2), z.string()]).default(1).describe("1/incident ou 2/request"),
       priority: z.number().int().min(1).max(6).default(3).describe("Priorité (1..6)"),
       urgency: z.number().int().min(1).max(6).optional().describe("Urgence (1..6)"),
@@ -860,12 +913,22 @@ export function registerTools(server: FastMCP<McpAuthSession>, deps: ToolDeps): 
     execute: async (a, ctx) => {
       assertWritable(config, ctx.session);
       const { service, approval } = userScopeOf(ctx);
-      const typeCode = parseTypeValue(a.type) ?? 1;
+      const applied: string[] = [];
+      // Préréglage « carlovers » : ne remplace jamais une valeur explicite.
+      const presetDefaults =
+        a.preset === "carlovers" ? { type: 1, priority: 3, entities_id: 0 } : {};
+      const typeCode = parseTypeValue(a.type) ?? presetDefaults.type ?? 1;
+      const priority = a.priority ?? presetDefaults.priority ?? 3;
+      const entitiesId = a.entities_id ?? presetDefaults.entities_id;
+      if (a.preset && a.type === undefined) applied.push(`type=${service.typeLabel(typeCode)} (preset)`);
+      if (a.preset && a.priority === undefined) applied.push(`priorité=${service.priorityLabel(priority)} (preset)`);
+      if (a.preset && a.entities_id === undefined && entitiesId !== undefined) applied.push(`entité=#${entitiesId} (preset)`);
+      if (a.itilcategories_id === undefined) applied.push("catégorie=non définie (à fournir via itilcategories_id)");
       const fields: Record<string, unknown> = {
         name: a.name,
         content: a.content,
         type: typeCode,
-        priority: a.priority,
+        priority,
       };
       if (a.urgency !== undefined) fields["urgency"] = a.urgency;
       if (a.impact !== undefined) fields["impact"] = a.impact;
@@ -876,13 +939,14 @@ export function registerTools(server: FastMCP<McpAuthSession>, deps: ToolDeps): 
       }
       if (a.users_id_assign !== undefined) fields["users_id_assign"] = a.users_id_assign;
       if (a.groups_id_assign !== undefined) fields["groups_id_assign"] = a.groups_id_assign;
-      if (a.entities_id !== undefined) fields["entities_id"] = a.entities_id;
+      if (entitiesId !== undefined) fields["entities_id"] = entitiesId;
 
       const labeler = await makeValueLabeler(service, fields);
       const lines = [
         { field: "Titre", from: "", to: a.name },
         { field: "Type", from: "", to: service.typeLabel(typeCode) },
-        { field: "Priorité", from: "", to: service.priorityLabel(a.priority) },
+        { field: "Priorité", from: "", to: service.priorityLabel(priority) },
+        ...(applied.length > 0 ? [{ field: "Préréglage", from: "", to: applied.join(" ; ") }] : []),
         ...(a.urgency !== undefined ? [{ field: "Urgence", from: "", to: service.urgencyLabel(a.urgency) }] : []),
         ...(a.impact !== undefined ? [{ field: "Impact", from: "", to: service.impactLabel(a.impact) }] : []),
         ...(a.itilcategories_id !== undefined
@@ -897,8 +961,8 @@ export function registerTools(server: FastMCP<McpAuthSession>, deps: ToolDeps): 
         ...(a.groups_id_assign !== undefined
           ? [{ field: "Groupe assigné", from: "", to: labeler("groups_id_assign", a.groups_id_assign) ?? `#${a.groups_id_assign}` }]
           : []),
-        ...(a.entities_id !== undefined
-          ? [{ field: "Entité", from: "", to: labeler("entities_id", a.entities_id) ?? `#${a.entities_id}` }]
+        ...(entitiesId !== undefined
+          ? [{ field: "Entité", from: "", to: labeler("entities_id", entitiesId) ?? `#${entitiesId}` }]
           : []),
         { field: "Description", from: "", to: a.content.slice(0, 200) },
       ];
@@ -1171,6 +1235,77 @@ export function registerTools(server: FastMCP<McpAuthSession>, deps: ToolDeps): 
             solutionTypeId: solutiontypes_id,
             closeTicket: close_ticket,
           }),
+      });
+      return planResponse(staged, config.writes.pendingTtlSec);
+    },
+  });
+
+  addTool("write", {
+    name: "glpi_resolve_ticket_plan",
+    description:
+      "PRÉPARE la résolution complète d'un ticket en UN SEUL plan : solution (obligatoire), statut cible (défaut résolu=5, surchargeable) et suivi optionnel. Une seule confirmation applique l'ensemble ; le résultat signale explicitement chaque effet réussi ou en échec.",
+    parameters: z.object({
+      ticket_id: z.number().int().positive(),
+      solution: z.string().min(1).describe("Contenu de la solution (ITILSolution)"),
+      status: z
+        .union([z.number().int().min(1).max(6), z.string()])
+        .optional()
+        .describe("Statut cible après résolution (défaut 5/résolu ; 6/closed pour clore)"),
+      followup: z.string().min(1).optional().describe("Suivi complémentaire ajouté avec la résolution"),
+      is_private: z.boolean().optional().describe("Note privée pour le suivi (défaut GLPI_DEFAULT_FOLLOWUP_PRIVATE)"),
+      approval_status: z
+        .number()
+        .int()
+        .min(2)
+        .max(4)
+        .default(SolutionApprovalStatus.WAITING)
+        .describe("Statut d'approbation de la solution : 2=En attente (défaut), 3=Approuvée, 4=Refusée"),
+      solutiontypes_id: z.number().int().positive().optional().describe("ID du type de solution"),
+    }),
+    execute: async (a, ctx) => {
+      assertWritable(config, ctx.session);
+      const { service, approval } = userScopeOf(ctx);
+      const targetStatus = a.status === undefined ? 5 : parseStatusValue(a.status);
+      if (targetStatus === null) throw new GlpiError("INVALID_INPUT", `Statut GLPI invalide : ${String(a.status)}`);
+      const current = await service.getTicket(a.ticket_id);
+      const priv = a.is_private ?? config.writes.defaultFollowupPrivate;
+      const lines = [
+        ...describeSolution(
+          current,
+          a.solution,
+          { approvalStatus: a.approval_status, closeTicket: targetStatus === 6 },
+          service,
+        ),
+        { field: "Statut cible", from: current.status?.label ?? "?", to: service.statusLabel(targetStatus) },
+        ...(a.followup ? describeFollowup(current, a.followup, priv) : []),
+      ];
+      const staged = approval.stage({
+        kind: "ticket.resolve",
+        summary: `Résoudre le ticket #${a.ticket_id} (solution${a.followup ? " + suivi" : ""} → ${service.statusLabel(targetStatus)})`,
+        detail: formatLines(lines),
+        execute: async () => {
+          const effects: Array<{ effect: string; ok: boolean; result?: unknown; error?: string }> = [];
+          const run = async (effect: string, fn: () => Promise<unknown>) => {
+            try {
+              effects.push({ effect, ok: true, result: await fn() });
+            } catch (err) {
+              effects.push({ effect, ok: false, error: err instanceof Error ? err.message : String(err) });
+            }
+          };
+          await run("solution", () =>
+            service.addSolution(a.ticket_id, a.solution, {
+              approvalStatus: a.approval_status as SolutionApprovalStatus,
+              solutionTypeId: a.solutiontypes_id,
+              closeTicket: targetStatus === 6,
+            }),
+          );
+          if (a.followup) await run("suivi", () => service.addFollowup(a.ticket_id, a.followup!, priv));
+          // addSolution positionne déjà 5 (résolu) ou 6 (clos) ; sinon on force le statut cible.
+          if (targetStatus !== 5 && targetStatus !== 6) {
+            await run("statut", () => service.updateTicket(a.ticket_id, { status: targetStatus }));
+          }
+          return { ok: effects.every((e) => e.ok), effects };
+        },
       });
       return planResponse(staged, config.writes.pendingTtlSec);
     },
